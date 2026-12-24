@@ -3,13 +3,17 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/hls.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'helper.dart';
+import 'subtitle_helper.dart';
 import 'types.dart';
 
 export 'package:background_downloader/background_downloader.dart';
+export 'package:background_downloader/hls.dart';
+export 'subtitle_helper.dart';
 export 'types.dart';
 
 enum _SessionControl { none, pause, cancel, delete }
@@ -30,45 +34,26 @@ class _HlsDownloadSession {
   HlsDownloadPhase phase = HlsDownloadPhase.preparing;
   _SessionControl control = _SessionControl.none;
 
-  List<String> segmentTaskIds = const [];
+  Transfer? videoTransfer;
+  List<Transfer> subtitleTransfers = const [];
   String? segmentDirectoryPath;
   String? outputFilePath;
+  String? playlistFilePath;
   String? finalTaskId;
+  List<HlsDownloadedSubtitle> subtitles = const [];
 
   bool get isActive =>
       phase == HlsDownloadPhase.preparing ||
       phase == HlsDownloadPhase.downloading ||
-      phase == HlsDownloadPhase.combining;
+      phase == HlsDownloadPhase.downloadingSubtitles ||
+      phase == HlsDownloadPhase.combining ||
+      phase == HlsDownloadPhase.attachingSubtitles;
 }
 
-class _SegmentTelemetry {
-  _SegmentTelemetry({required this.taskId, required this.index});
-
-  final String taskId;
-  final int index;
-
-  double progress = 0.0;
-  int? expectedFileSize;
-  double? networkSpeed;
-  DateTime lastUpdated = DateTime.now();
-}
-
-class _AggregatedTelemetry {
-  const _AggregatedTelemetry({
-    required this.progress,
-    this.totalExpectedFileSize,
-    this.downloadedBytes,
-    this.networkSpeed,
-    this.timeRemaining,
-  });
-
-  final double progress;
-  final int? totalExpectedFileSize;
-  final int? downloadedBytes;
-  final double? networkSpeed;
-  final Duration? timeRemaining;
-}
-
+/// Resilient HLS (`.m3u8`) downloader built on top of `background_downloader`
+/// 9.8+ native [HlsDownloadTask], [Transfer] API, [RetryConfig], and SQLite
+/// task storage, with full internal + external subtitle downloading and
+/// attachment support.
 @pragma('vm:entry-point')
 class HlsDownloader {
   HlsDownloader({
@@ -81,11 +66,36 @@ class HlsDownloader {
   final FileDownloader _fileDownloader;
   final DownloaderHelper _helper;
   final HlsLogCallback? logCallback;
+
   final Map<String, StreamController<HlsOverallTaskUpdate>>
   _overallUpdateControllers = {};
   final Map<String, HlsOverallTaskUpdate> _latestOverallUpdates = {};
   final Map<String, _HlsDownloadSession> _sessions = {};
 
+  bool _initialized = false;
+  bool _registeredPluginMode = false;
+
+  /// Ensures `background_downloader`'s SQLite tracking/auto-clean and the
+  /// built-in HLS [LogicalTaskHandler] are initialized.
+  ///
+  /// Safe to call multiple times; also called automatically by
+  /// [downloadToFile]. Call this during app startup if you rely on headless
+  /// background wake-ups after app termination on Android or iOS.
+  Future<void> ensureInitialized({bool registerPlugins = false}) async {
+    if (_initialized && (_registeredPluginMode || !registerPlugins)) {
+      return;
+    }
+    await _fileDownloader.start(autoCleanDatabase: true);
+    await _fileDownloader.registerLogicalTaskHandler(
+      protocol: hlsProtocol,
+      factory: hlsLogicalTaskHandlerFactory,
+      registerPlugins: registerPlugins,
+    );
+    _initialized = true;
+    _registeredPluginMode = _registeredPluginMode || registerPlugins;
+  }
+
+  /// Releases stream controllers and internal HTTP resources.
   void dispose() {
     for (final controller in _overallUpdateControllers.values) {
       if (!controller.isClosed) {
@@ -98,16 +108,16 @@ class HlsDownloader {
     _helper.dispose();
   }
 
+  /// Subscribes to aggregated progress and phase updates for [downloadId].
   Stream<HlsOverallTaskUpdate> listen(String downloadId) {
     final trimmedDownloadId = downloadId.trim();
     if (trimmedDownloadId.isEmpty) {
       throw const HlsDownloadException(
         code: HlsErrorCode.invalidOptions,
-        message: 'downloadId cannot be blank for listenOverall',
+        message: 'downloadId cannot be blank for listen',
       );
     }
-    final controller = _overallControllerFor(trimmedDownloadId);
-    return controller.stream;
+    return _overallControllerFor(trimmedDownloadId).stream;
   }
 
   HlsOverallTaskUpdate? latestOverallUpdate(String downloadId) {
@@ -118,14 +128,13 @@ class HlsDownloader {
     return _latestOverallUpdates[trimmedDownloadId];
   }
 
-  HlsDownloadPhase? phaseFor(String downloadId) {
-    return _sessions[downloadId.trim()]?.phase;
-  }
+  HlsDownloadPhase? phaseFor(String downloadId) =>
+      _sessions[downloadId.trim()]?.phase;
 
-  bool isPaused(String downloadId) {
-    return phaseFor(downloadId) == HlsDownloadPhase.paused;
-  }
+  bool isPaused(String downloadId) =>
+      phaseFor(downloadId) == HlsDownloadPhase.paused;
 
+  /// Pauses an active download via its underlying native [Transfer].
   Future<void> pauseDownload(String downloadId) async {
     final normalizedId = downloadId.trim();
     if (normalizedId.isEmpty) {
@@ -154,12 +163,13 @@ class HlsDownloader {
     }
 
     session.control = _SessionControl.pause;
-    await _cancelTasksForDownloadId(
-      normalizedId,
-      preferredTaskIds: session.segmentTaskIds,
-    );
+    final paused = await session.videoTransfer?.pause() ?? false;
+    if (!paused) {
+      await _cancelTasksForDownloadId(normalizedId, session);
+    }
   }
 
+  /// Resumes a paused or failed download.
   Future<HlsDownloadResult> resumeDownload(String downloadId) async {
     final normalizedId = downloadId.trim();
     if (normalizedId.isEmpty) {
@@ -199,6 +209,7 @@ class HlsDownloader {
     );
   }
 
+  /// Cancels an active download and all attached subtitle transfers.
   Future<void> cancelDownload(String downloadId) async {
     final normalizedId = downloadId.trim();
     if (normalizedId.isEmpty) {
@@ -213,10 +224,7 @@ class HlsDownloader {
       session.control = _SessionControl.cancel;
     }
 
-    await _cancelTasksForDownloadId(
-      normalizedId,
-      preferredTaskIds: session?.segmentTaskIds ?? const [],
-    );
+    await _cancelTasksForDownloadId(normalizedId, session);
 
     if (session == null || !session.isActive) {
       final lastKnown = _latestOverallUpdates[normalizedId];
@@ -231,10 +239,8 @@ class HlsDownloader {
           completedSegments: lastKnown?.completedSegments ?? 0,
           failedSegments: lastKnown?.failedSegments ?? 0,
           progress: lastKnown?.progress ?? 0.0,
-          totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-          downloadedBytes: lastKnown?.downloadedBytes,
-          networkSpeed: null,
-          timeRemaining: null,
+          totalSubtitles: lastKnown?.totalSubtitles ?? 0,
+          completedSubtitles: lastKnown?.completedSubtitles ?? 0,
           message: 'Canceled',
         ),
       );
@@ -243,6 +249,9 @@ class HlsDownloader {
     }
   }
 
+  /// Cancels any active transfer and deletes the video, playlist, segment
+  /// directory, attached subtitles, and persisted SQLite records for
+  /// [downloadId].
   Future<void> deleteDownload(String downloadId) async {
     final normalizedId = downloadId.trim();
     if (normalizedId.isEmpty) {
@@ -257,12 +266,9 @@ class HlsDownloader {
       session.control = _SessionControl.delete;
     }
 
-    await _cancelTasksForDownloadId(
-      normalizedId,
-      preferredTaskIds: session?.segmentTaskIds ?? const [],
-    );
-    await _deleteStoredOutputForDownload(normalizedId, session);
-    await _safeDeleteTaskGroupArtifacts(normalizedId);
+    await _cancelTasksForDownloadId(normalizedId, session);
+    await _deleteStoredArtifactsForDownload(normalizedId, session);
+    await _deleteTaskRecordsByGroup(normalizedId);
 
     _sessions.remove(normalizedId);
     final lastKnown = _latestOverallUpdates[normalizedId];
@@ -274,10 +280,8 @@ class HlsDownloader {
         completedSegments: lastKnown?.completedSegments ?? 0,
         failedSegments: lastKnown?.failedSegments ?? 0,
         progress: lastKnown?.progress ?? 0.0,
-        totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-        downloadedBytes: lastKnown?.downloadedBytes,
-        networkSpeed: null,
-        timeRemaining: null,
+        totalSubtitles: lastKnown?.totalSubtitles ?? 0,
+        completedSubtitles: lastKnown?.completedSubtitles ?? 0,
         message: 'Deleted',
       ),
     );
@@ -285,6 +289,9 @@ class HlsDownloader {
     await _closeOverallController(normalizedId, keepLatestUpdate: false);
   }
 
+  /// Legacy convenience wrapper kept for backwards compatibility.
+  ///
+  /// Now downloads and attaches [subsUrl] when provided instead of ignoring it.
   @Deprecated('Use downloadToFile for typed result and stronger validation.')
   Future<bool> download(
     String streamLink,
@@ -301,25 +308,26 @@ class HlsDownloader {
       );
     }
 
-    if (subsUrl != null && subsUrl.trim().isNotEmpty) {
-      _log(
-        options: const HlsDownloadOptions(logLevel: HlsLogLevel.debug),
-        level: HlsLogLevel.debug,
-        message: 'Subtitle URL is currently ignored: $subsUrl',
-      );
-    }
+    final externalSubtitles = subsUrl != null && subsUrl.trim().isNotEmpty
+        ? [HlsExternalSubtitle(url: subsUrl.trim())]
+        : const <HlsExternalSubtitle>[];
 
     final result = await downloadToFile(
       streamLink,
       fileName,
       options: HlsDownloadOptions(
         retryAttempts: retryAttempts,
+        maxConcurrentSegments: parallelBatches.clamp(1, 16),
         customHeaders: customHeaders,
+        externalSubtitles: externalSubtitles,
       ),
     );
     return result.isSuccess;
   }
 
+  /// Downloads an HLS (`.m3u8`) stream using `background_downloader` 9.8+
+  /// [HlsDownloadTask] and the [Transfer] API, along with internal and external
+  /// subtitles attached to the video.
   Future<HlsDownloadResult> downloadToFile(
     String manifestUrl,
     String fileName, {
@@ -340,7 +348,6 @@ class HlsDownloader {
     }
 
     final downloadId = customDownloadId ?? _helper.generateId();
-
     final activeSession = _sessions[downloadId];
     if (activeSession != null && activeSession.isActive) {
       throw const HlsDownloadException(
@@ -356,18 +363,13 @@ class HlsDownloader {
       options: options,
     );
     _sessions[downloadId] = session;
-    session.control = _SessionControl.none;
-    session.phase = HlsDownloadPhase.preparing;
-    session.segmentTaskIds = const [];
-    session.segmentDirectoryPath = null;
-    session.outputFilePath = null;
-    session.finalTaskId = null;
 
-    String? segmentDirectoryPath;
-    List<String> segmentTaskIds = const [];
-    final Map<String, _SegmentTelemetry> segmentTelemetryByTaskId = {};
+    String? hlsWorkDirectoryPath;
     try {
-      await _fileDownloader.trackTasks();
+      await ensureInitialized(
+        registerPlugins: options.registerPluginsInBackground,
+      );
+
       session.phase = HlsDownloadPhase.preparing;
       _emitOverallUpdate(
         HlsOverallTaskUpdate(
@@ -376,16 +378,31 @@ class HlsDownloader {
           totalSegments: 0,
           completedSegments: 0,
           failedSegments: 0,
-          progress: 0,
-          message: 'Resolving playlist',
+          progress: 0.0,
+          message: 'Inspecting playlist',
         ),
       );
 
+      final resolvedSubtitleSelection = options.effectiveSubtitleSelection;
       final manifest = await _helper.resolveManifest(
         manifestUrl: manifestUrl,
         customHeaders: options.customHeaders,
         variantSelection: options.variantSelection,
+        targetBandwidth: options.targetBandwidth,
+        preferredAudioLanguage: options.preferredAudioLanguage,
+        subtitleSelection: resolvedSubtitleSelection,
+        subtitleLanguages: options.subtitleLanguages,
+        maxRetries: options.retryAttempts,
       );
+
+      if (!manifest.isVod && !options.allowLivePlaylist) {
+        throw const HlsDownloadException(
+          code: HlsErrorCode.livePlaylistNotSupported,
+          message:
+              'Live HLS playlists without #EXT-X-ENDLIST are not supported '
+              '(set allowLivePlaylist: true to override)',
+        );
+      }
 
       if (manifest.segments.isEmpty) {
         throw const HlsDownloadException(
@@ -395,41 +412,100 @@ class HlsDownloader {
       }
 
       final appDocDir = await getApplicationDocumentsDirectory();
-      final relativeSegmentDirectory = p.join('hls_segments', downloadId);
-      segmentDirectoryPath = p.join(appDocDir.path, relativeSegmentDirectory);
-      session.segmentDirectoryPath = segmentDirectoryPath;
-      await Directory(segmentDirectoryPath).create(recursive: true);
+      final outputRootPath =
+          options.outputDirectoryPath?.trim().isNotEmpty == true
+          ? options.outputDirectoryPath!.trim()
+          : appDocDir.path;
+      await Directory(outputRootPath).create(recursive: true);
 
-      final downloadTasks = <DownloadTask>[];
-      for (var i = 0; i < manifest.segments.length; i++) {
-        final segment = manifest.segments[i];
-        final task = DownloadTask(
-          url: segment.uri.toString(),
-          headers: options.customHeaders,
-          filename: _helper.segmentFileName(i + 1),
-          directory: relativeSegmentDirectory,
-          baseDirectory: BaseDirectory.applicationDocuments,
-          retries: options.retryAttempts,
-          group: downloadId,
-          metaData: jsonEncode({
-            'segmentIndex': i,
-            'totalSegments': manifest.segments.length,
-          }),
-        );
-        downloadTasks.add(task);
-        segmentTelemetryByTaskId[task.taskId] = _SegmentTelemetry(
-          taskId: task.taskId,
-          index: i,
+      final requestedOutputMode = options.effectiveOutputMode;
+      final sanitizedBaseName = _helper.sanitizeFileName(fileName);
+      final baseStem = p.extension(sanitizedBaseName).isEmpty
+          ? sanitizedBaseName
+          : p.basenameWithoutExtension(sanitizedBaseName);
+
+      // Isolated directory for HlsDownloadTask artifacts (segments, child
+      // playlists, encryption keys, init maps).
+      final relativeHlsDir = p.join('hls_downloads', downloadId);
+      hlsWorkDirectoryPath = p.join(appDocDir.path, relativeHlsDir);
+      session.segmentDirectoryPath = hlsWorkDirectoryPath;
+      await Directory(hlsWorkDirectoryPath).create(recursive: true);
+
+      // Determine whether we can use native stitchSegments directly or need
+      // localPlaylist first (for AES-128 decryption, internal subtitle
+      // extraction, or muxing demuxed audio).
+      final wantsInternalSubs =
+          resolvedSubtitleSelection != HlsSubtitleSelection.none &&
+          manifest.subtitleRenditions.isNotEmpty;
+      final canUseNativeStitch =
+          requestedOutputMode == HlsOutputMode.stitchSegments &&
+          !manifest.isEncrypted &&
+          !manifest.hasSeparateAudio &&
+          !wantsInternalSubs &&
+          options.subtitleMuxer == null;
+
+      if (requestedOutputMode == HlsOutputMode.stitchSegments &&
+          manifest.hasSeparateAudio &&
+          options.subtitleMuxer == null) {
+        throw const HlsDownloadException(
+          code: HlsErrorCode.combineFailed,
+          message:
+              'HLS stream has separate demuxed audio renditions which cannot be '
+              'stitched without muxing; use HlsOutputMode.localPlaylist or '
+              'provide HlsDownloadOptions.subtitleMuxer',
         );
       }
 
-      segmentTaskIds = downloadTasks.map((task) => task.taskId).toList();
-      session.segmentTaskIds = segmentTaskIds;
+      final nativeOutputMode = canUseNativeStitch
+          ? HlsOutputMode.stitchSegments
+          : HlsOutputMode.localPlaylist;
 
-      var completedSegments = 0;
-      var failedSegments = 0;
+      final combinedFileName = _helper.buildOutputFileName(
+        fileName,
+        options.outputFileExtension,
+      );
+      final nativeTaskFileName = canUseNativeStitch
+          ? combinedFileName
+          : '$baseStem.m3u8';
+
+      final nativeTaskId = 'hls-task-$downloadId';
+      final hlsTask = HlsDownloadTask.create(
+        taskId: nativeTaskId,
+        url: manifestUrl,
+        filename: nativeTaskFileName,
+        directory: relativeHlsDir,
+        baseDirectory: BaseDirectory.applicationDocuments,
+        group: downloadId,
+        headers: options.customHeaders,
+        updates: Updates.statusAndProgress,
+        requiresWiFi: options.requiresWiFi,
+        retries: options.retryAttempts,
+        subTaskRetries: options.retryAttempts,
+        allowPause: true,
+        priority: _effectivePriority(options),
+        stallTimeout: options.stallTimeout,
+        notificationConfig: options.notificationConfig,
+        options: _buildTaskOptions(options),
+        variantSelection: options.variantSelection,
+        targetBandwidth: options.targetBandwidth,
+        preferredAudioLanguage: options.preferredAudioLanguage,
+        subtitleSelection: canUseNativeStitch
+            ? HlsSubtitleSelection.none
+            : resolvedSubtitleSelection,
+        subtitleLanguages: options.subtitleLanguages,
+        maxConcurrentSegments: options.maxConcurrentSegments,
+        outputMode: nativeOutputMode,
+        allowLivePlaylist: options.allowLivePlaylist,
+        displayName: fileName,
+        metaData: jsonEncode({
+          'type': 'hls_native_task',
+          'downloadId': downloadId,
+          'manifestUrl': manifestUrl,
+          'outputMode': requestedOutputMode.name,
+        }),
+      );
+
       session.phase = HlsDownloadPhase.downloading;
-
       _emitOverallUpdate(
         HlsOverallTaskUpdate(
           downloadId: downloadId,
@@ -437,117 +513,25 @@ class HlsDownloader {
           totalSegments: manifest.segments.length,
           completedSegments: 0,
           failedSegments: 0,
-          progress: 0,
-          message: 'Downloading segments',
+          progress: 0.0,
+          message: 'Downloading HLS stream',
         ),
       );
 
-      final batch = await _fileDownloader.downloadBatch(
-        downloadTasks,
-        batchProgressCallback: (succeeded, failed) {
-          completedSegments = succeeded;
-          failedSegments = failed;
-          options.batchProgressCallback?.call(succeeded, failed);
+      final transfer = await _fileDownloader.transfers.start(hlsTask);
+      session.videoTransfer = transfer;
 
-          final aggregate = _aggregateDownloadTelemetry(
-            segmentTelemetryByTaskId: segmentTelemetryByTaskId,
-            totalSegments: manifest.segments.length,
-            completedSegments: completedSegments,
-            failedSegments: failedSegments,
-          );
-
-          _emitOverallUpdate(
-            HlsOverallTaskUpdate(
-              downloadId: downloadId,
-              phase: HlsDownloadPhase.downloading,
-              totalSegments: manifest.segments.length,
-              completedSegments: completedSegments,
-              failedSegments: failedSegments,
-              progress: aggregate.progress,
-              totalExpectedFileSize: aggregate.totalExpectedFileSize,
-              downloadedBytes: aggregate.downloadedBytes,
-              networkSpeed: aggregate.networkSpeed,
-              timeRemaining: aggregate.timeRemaining,
-              message: 'Downloading segments',
-            ),
-          );
-        },
-        taskStatusCallback: (statusUpdate) {
-          final segmentTaskId = statusUpdate.task.taskId;
-          final segment = segmentTelemetryByTaskId[segmentTaskId];
-          if (segment != null) {
-            _applySegmentStatus(segment, statusUpdate.status);
-          }
-
-          final aggregate = _aggregateDownloadTelemetry(
-            segmentTelemetryByTaskId: segmentTelemetryByTaskId,
-            totalSegments: manifest.segments.length,
-            completedSegments: completedSegments,
-            failedSegments: failedSegments,
-          );
-
-          _emitOverallUpdate(
-            HlsOverallTaskUpdate(
-              downloadId: downloadId,
-              phase: HlsDownloadPhase.downloading,
-              totalSegments: manifest.segments.length,
-              completedSegments: completedSegments,
-              failedSegments: failedSegments,
-              progress: aggregate.progress,
-              totalExpectedFileSize: aggregate.totalExpectedFileSize,
-              downloadedBytes: aggregate.downloadedBytes,
-              networkSpeed: aggregate.networkSpeed,
-              timeRemaining: aggregate.timeRemaining,
-              latestTaskUpdate: statusUpdate,
-              message: 'Downloading segments',
-            ),
-          );
-        },
-        taskProgressCallback: (progressUpdate) {
-          final segmentTaskId = progressUpdate.task.taskId;
-          final segment = segmentTelemetryByTaskId[segmentTaskId];
-          if (segment != null) {
-            segment.progress = (progressUpdate.progress.clamp(0.0, 1.0) as num)
-                .toDouble();
-            final expectedSize = progressUpdate.expectedFileSize;
-            if (expectedSize > 0) {
-              segment.expectedFileSize = expectedSize;
-            }
-            final speed = progressUpdate.networkSpeed;
-            segment.networkSpeed = speed > 0 ? speed : null;
-            segment.lastUpdated = DateTime.now();
-          }
-
-          final aggregate = _aggregateDownloadTelemetry(
-            segmentTelemetryByTaskId: segmentTelemetryByTaskId,
-            totalSegments: manifest.segments.length,
-            completedSegments: completedSegments,
-            failedSegments: failedSegments,
-          );
-
-          _emitOverallUpdate(
-            HlsOverallTaskUpdate(
-              downloadId: downloadId,
-              phase: HlsDownloadPhase.downloading,
-              totalSegments: manifest.segments.length,
-              completedSegments: completedSegments,
-              failedSegments: failedSegments,
-              progress: aggregate.progress,
-              totalExpectedFileSize: aggregate.totalExpectedFileSize,
-              downloadedBytes: aggregate.downloadedBytes,
-              networkSpeed: aggregate.networkSpeed,
-              timeRemaining: aggregate.timeRemaining,
-              latestTaskUpdate: progressUpdate,
-              message: 'Downloading segments',
-            ),
-          );
-        },
+      final finalStatusUpdate = await _awaitTransferWithUpdates(
+        downloadId: downloadId,
+        session: session,
+        transfer: transfer,
+        totalSegments: manifest.segments.length,
+        options: options,
       );
 
-      await _removeTemporarySegmentTaskRecords(segmentTaskIds);
+      _checkControlState(session, downloadId, manifest.segments.length);
 
-      if (session.control == _SessionControl.pause) {
-        final lastKnown = _latestOverallUpdates[downloadId];
+      if (finalStatusUpdate.status == TaskStatus.paused) {
         session.phase = HlsDownloadPhase.paused;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
@@ -555,21 +539,11 @@ class HlsDownloader {
             phase: HlsDownloadPhase.paused,
             totalSegments: manifest.segments.length,
             completedSegments:
-                lastKnown?.completedSegments ?? completedSegments,
-            failedSegments: lastKnown?.failedSegments ?? failedSegments,
-            progress:
-                (lastKnown?.progress ??
-                        (manifest.segments.isEmpty
-                            ? 0.0
-                            : (completedSegments + failedSegments) /
-                                  manifest.segments.length))
-                    .clamp(0.0, 1.0),
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes: lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
+                ((transfer.progress ?? 0.0) * manifest.segments.length).floor(),
+            failedSegments: 0,
+            progress: (transfer.progress ?? 0.0).clamp(0.0, 1.0),
             message: 'Paused',
-            latestTaskUpdate: lastKnown?.latestTaskUpdate,
+            latestTaskUpdate: finalStatusUpdate,
           ),
         );
         throw const HlsDownloadException(
@@ -578,206 +552,387 @@ class HlsDownloader {
         );
       }
 
-      if (session.control == _SessionControl.cancel ||
-          session.control == _SessionControl.delete) {
-        final lastKnown = _latestOverallUpdates[downloadId];
-        session.phase = HlsDownloadPhase.canceled;
-        await _deleteStoredOutputForDownload(downloadId, session);
-        await _safeDeleteTaskGroupArtifacts(downloadId);
-        _sessions.remove(downloadId);
-        _emitOverallUpdate(
-          HlsOverallTaskUpdate(
-            downloadId: downloadId,
-            phase: HlsDownloadPhase.canceled,
-            totalSegments: manifest.segments.length,
-            completedSegments:
-                lastKnown?.completedSegments ?? completedSegments,
-            failedSegments: lastKnown?.failedSegments ?? failedSegments,
-            progress: (lastKnown?.progress ?? 0.0).clamp(0.0, 1.0),
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes: lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
-            message: session.control == _SessionControl.delete
-                ? 'Deleted'
-                : 'Canceled',
-            latestTaskUpdate: lastKnown?.latestTaskUpdate,
-          ),
-        );
+      if (finalStatusUpdate.status == TaskStatus.canceled) {
         throw const HlsDownloadException(
           code: HlsErrorCode.downloadCanceled,
           message: 'Download canceled',
         );
       }
 
-      if (batch.numFailed > 0) {
-        final lastKnown = _latestOverallUpdates[downloadId];
-        session.phase = HlsDownloadPhase.failed;
-        _emitOverallUpdate(
-          HlsOverallTaskUpdate(
-            downloadId: downloadId,
-            phase: HlsDownloadPhase.failed,
-            totalSegments: manifest.segments.length,
-            completedSegments: batch.numSucceeded,
-            failedSegments: batch.numFailed,
-            progress: 1.0,
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes: lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
-            message: 'One or more segment downloads failed',
-          ),
-        );
+      if (finalStatusUpdate.status != TaskStatus.complete) {
+        final reason =
+            finalStatusUpdate.exception?.description ??
+            'HLS transfer ended with ${finalStatusUpdate.status.name}';
         throw HlsDownloadException(
           code: HlsErrorCode.segmentDownloadFailed,
-          message:
-              'Failed to download ${batch.numFailed} of ${manifest.segments.length} segments',
+          message: reason,
+          cause: finalStatusUpdate.exception,
         );
       }
 
-      String? outputFilePath;
-      String? finalTaskId;
-      if (options.combineSegments) {
-        session.phase = HlsDownloadPhase.combining;
-        final outputFileName = _helper.buildOutputFileName(
-          fileName,
-          options.outputFileExtension,
+      final nativeOutputPath = await finalStatusUpdate.task.filePath();
+      String? localPlaylistPath = canUseNativeStitch ? null : nativeOutputPath;
+      String? primaryOutputPath = nativeOutputPath;
+
+      // 1. Extract internal subtitles if we downloaded a local playlist.
+      final downloadedSubtitles = <HlsDownloadedSubtitle>[];
+      final subtitleFailures = <HlsSubtitleFailure>[];
+      if (!canUseNativeStitch && localPlaylistPath != null) {
+        final internalSubs = await SubtitleHelper.extractInternalSubtitles(
+          masterPlaylistPath: localPlaylistPath,
+          mergeSegmentsToVttFile: true,
         );
-        final outputRootPath =
-            options.outputDirectoryPath?.trim().isNotEmpty == true
-            ? options.outputDirectoryPath!.trim()
-            : appDocDir.path;
-        await Directory(outputRootPath).create(recursive: true);
-        outputFilePath = p.join(outputRootPath, outputFileName);
-        session.outputFilePath = outputFilePath;
+        downloadedSubtitles.addAll(internalSubs);
+      }
 
-        final lastKnown = _latestOverallUpdates[downloadId];
+      // 2. Download external subtitles (always alongside internal by default).
+      final internalLanguages = downloadedSubtitles.isNotEmpty
+          ? downloadedSubtitles.map((s) => s.language)
+          : manifest.subtitleRenditions.map((r) => r.language ?? 'und');
+      final externalToDownload = SubtitleHelper.filterExternalSubtitles(
+        externalSubtitles: options.externalSubtitles,
+        policy: options.subtitlePolicy,
+        internalLanguages: internalLanguages,
+      );
 
+      final externalPlaylistAttachments =
+          <({HlsDownloadedSubtitle subtitle, String relativePlaylistUri})>[];
+      final externalTargetDir =
+          requestedOutputMode == HlsOutputMode.localPlaylist
+          ? p.dirname(localPlaylistPath ?? nativeOutputPath)
+          : outputRootPath;
+
+      if (externalToDownload.isNotEmpty) {
+        session.phase = HlsDownloadPhase.downloadingSubtitles;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
             downloadId: downloadId,
-            phase: HlsDownloadPhase.combining,
+            phase: HlsDownloadPhase.downloadingSubtitles,
             totalSegments: manifest.segments.length,
             completedSegments: manifest.segments.length,
             failedSegments: 0,
-            progress: 1.0,
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes:
-                lastKnown?.totalExpectedFileSize ?? lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
-            message: 'Combining segments',
+            progress: 0.92,
+            totalSubtitles: externalToDownload.length,
+            completedSubtitles: 0,
+            message: 'Downloading external subtitles',
           ),
         );
 
-        await _helper.combineSegmentsToFile(
-          segments: manifest.segments,
-          segmentDirectoryPath: segmentDirectoryPath,
-          outputFilePath: outputFilePath,
-          customHeaders: options.customHeaders,
+        final extResult = await _downloadExternalSubtitles(
+          downloadId: downloadId,
+          session: session,
+          baseStem: baseStem,
+          targetDirPath: externalTargetDir,
+          externalSubtitles: externalToDownload,
+          videoDurationSeconds: manifest.totalDurationSeconds,
+          options: options,
+          generateHlsPlaylists:
+              requestedOutputMode == HlsOutputMode.localPlaylist &&
+              options.attachSubtitlesToPlaylist,
         );
 
-        if (session.control == _SessionControl.cancel ||
-            session.control == _SessionControl.delete) {
-          session.phase = HlsDownloadPhase.canceled;
-          await _deleteStoredOutputForDownload(downloadId, session);
-          await _safeDeleteTaskGroupArtifacts(downloadId);
-          throw const HlsDownloadException(
-            code: HlsErrorCode.downloadCanceled,
-            message: 'Download canceled',
+        downloadedSubtitles.addAll(extResult.subtitles);
+        subtitleFailures.addAll(extResult.failures);
+        externalPlaylistAttachments.addAll(extResult.playlistAttachments);
+      }
+
+      _checkControlState(session, downloadId, manifest.segments.length);
+
+      // 3. Attach external subtitles into the rewritten local master .m3u8.
+      if (requestedOutputMode == HlsOutputMode.localPlaylist &&
+          localPlaylistPath != null &&
+          options.attachSubtitlesToPlaylist &&
+          externalPlaylistAttachments.isNotEmpty) {
+        session.phase = HlsDownloadPhase.attachingSubtitles;
+        _emitOverallUpdate(
+          HlsOverallTaskUpdate(
+            downloadId: downloadId,
+            phase: HlsDownloadPhase.attachingSubtitles,
+            totalSegments: manifest.segments.length,
+            completedSegments: manifest.segments.length,
+            failedSegments: 0,
+            progress: 0.96,
+            totalSubtitles: downloadedSubtitles.length,
+            completedSubtitles: downloadedSubtitles.length,
+            message: 'Attaching subtitles to playlist',
+          ),
+        );
+        localPlaylistPath =
+            await SubtitleHelper.attachExternalSubtitlesToPlaylist(
+              playlistPath: localPlaylistPath,
+              externalEntries: externalPlaylistAttachments,
+              bandwidth: manifest.selectedVariant?.bandwidth,
+            );
+        primaryOutputPath = localPlaylistPath;
+      }
+
+      // 4. Produce combined/decrypted video file in stitchSegments mode.
+      if (requestedOutputMode == HlsOutputMode.stitchSegments) {
+        final destinationVideoPath = p.join(outputRootPath, combinedFileName);
+        if (canUseNativeStitch) {
+          // Move or copy the natively stitched file into outputRootPath.
+          if (p.normalize(nativeOutputPath) !=
+              p.normalize(destinationVideoPath)) {
+            await _moveFile(nativeOutputPath, destinationVideoPath);
+          }
+          primaryOutputPath = destinationVideoPath;
+        } else if (!manifest.hasSeparateAudio) {
+          session.phase = HlsDownloadPhase.combining;
+          _emitOverallUpdate(
+            HlsOverallTaskUpdate(
+              downloadId: downloadId,
+              phase: HlsDownloadPhase.combining,
+              totalSegments: manifest.segments.length,
+              completedSegments: manifest.segments.length,
+              failedSegments: 0,
+              progress: 0.95,
+              totalSubtitles: downloadedSubtitles.length,
+              completedSubtitles: downloadedSubtitles.length,
+              message: manifest.isEncrypted
+                  ? 'Decrypting and combining segments'
+                  : 'Combining segments',
+            ),
+          );
+
+          final videoMediaPlaylistPath = await _locateLocalVideoPlaylist(
+            localPlaylistPath!,
+          );
+          final localSegments = await _helper.parseLocalMediaPlaylist(
+            videoMediaPlaylistPath,
+          );
+          await _helper.combineSegmentsToFile(
+            segments: localSegments,
+            segmentDirectoryPath: hlsWorkDirectoryPath,
+            outputFilePath: destinationVideoPath,
+            customHeaders: options.customHeaders,
+            maxRetries: options.retryAttempts,
+          );
+          primaryOutputPath = destinationVideoPath;
+
+          // Copy internal subtitle sidecar files next to the combined video so
+          // deleting the raw segment dir never breaks attached subtitles.
+          for (var i = 0; i < downloadedSubtitles.length; i++) {
+            final sub = downloadedSubtitles[i];
+            if (sub.source != HlsSubtitleSource.internal ||
+                sub.filePath == null) {
+              continue;
+            }
+            final srcFile = File(sub.filePath!);
+            if (!await srcFile.exists()) {
+              continue;
+            }
+            final copiedName =
+                '${baseStem}_sub_${i}_${SubtitleHelper.sanitizeTag(sub.language)}.vtt';
+            final copiedPath = p.join(outputRootPath, copiedName);
+            if (p.normalize(srcFile.path) != p.normalize(copiedPath)) {
+              await srcFile.copy(copiedPath);
+              downloadedSubtitles[i] = HlsDownloadedSubtitle(
+                source: sub.source,
+                language: sub.language,
+                name: sub.name,
+                format: sub.format,
+                filePath: copiedPath,
+                playlistPath: options.deleteSegmentsAfterCombine
+                    ? null
+                    : sub.playlistPath,
+                sourceUrl: sub.sourceUrl,
+                isDefault: sub.isDefault,
+                autoSelect: sub.autoSelect,
+                isForced: sub.isForced,
+                convertedToVtt: sub.convertedToVtt,
+              );
+            }
+          }
+        }
+      }
+
+      // If localPlaylist mode with custom outputDirectoryPath, copy output
+      // directory contents if requested destination differs.
+      if (requestedOutputMode == HlsOutputMode.localPlaylist &&
+          options.outputDirectoryPath?.trim().isNotEmpty == true &&
+          localPlaylistPath != null) {
+        final normalizedTarget = p.normalize(outputRootPath);
+        final normalizedCurrent = p.normalize(p.dirname(localPlaylistPath));
+        if (normalizedTarget != normalizedCurrent) {
+          final movedPlaylistPath = await _copyDirectoryContents(
+            sourceDir: normalizedCurrent,
+            targetDir: normalizedTarget,
+            entryFileName: p.basename(localPlaylistPath),
+          );
+          for (var i = 0; i < downloadedSubtitles.length; i++) {
+            final sub = downloadedSubtitles[i];
+            downloadedSubtitles[i] = HlsDownloadedSubtitle(
+              source: sub.source,
+              language: sub.language,
+              name: sub.name,
+              format: sub.format,
+              filePath: sub.filePath == null
+                  ? null
+                  : p.join(normalizedTarget, p.basename(sub.filePath!)),
+              playlistPath: sub.playlistPath == null
+                  ? null
+                  : p.join(normalizedTarget, p.basename(sub.playlistPath!)),
+              sourceUrl: sub.sourceUrl,
+              isDefault: sub.isDefault,
+              autoSelect: sub.autoSelect,
+              isForced: sub.isForced,
+              convertedToVtt: sub.convertedToVtt,
+            );
+          }
+          localPlaylistPath = movedPlaylistPath;
+          primaryOutputPath = movedPlaylistPath;
+        }
+      }
+
+      // 5. Optional pluggable container muxer hook to embed subtitles directly
+      //    into a single container file (e.g., MP4/MKV via FFmpeg).
+      var attachedToContainer = false;
+      final muxer = options.subtitleMuxer;
+      if (muxer != null) {
+        session.phase = HlsDownloadPhase.attachingSubtitles;
+        _emitOverallUpdate(
+          HlsOverallTaskUpdate(
+            downloadId: downloadId,
+            phase: HlsDownloadPhase.attachingSubtitles,
+            totalSegments: manifest.segments.length,
+            completedSegments: manifest.segments.length,
+            failedSegments: 0,
+            progress: 0.98,
+            totalSubtitles: downloadedSubtitles.length,
+            completedSubtitles: downloadedSubtitles.length,
+            message: 'Embedding subtitles into video container',
+          ),
+        );
+
+        final suggestedMuxOutput = p.join(outputRootPath, combinedFileName);
+        final HlsMuxResult? muxResult;
+        try {
+          muxResult = await muxer(
+            HlsMuxRequest(
+              downloadId: downloadId,
+              videoFilePath: primaryOutputPath,
+              outputFilePath: suggestedMuxOutput,
+              subtitles: List<HlsDownloadedSubtitle>.unmodifiable(
+                downloadedSubtitles,
+              ),
+              localPlaylistPath: localPlaylistPath,
+              options: options,
+            ),
+          );
+        } catch (error, stackTrace) {
+          throw HlsDownloadException(
+            code: HlsErrorCode.subtitleAttachFailed,
+            message: 'Subtitle muxer failed: $error',
+            cause: error,
+            stackTrace: stackTrace,
           );
         }
 
-        finalTaskId = await _storeFinalOutputTaskRecord(
-          downloadId: downloadId,
-          filePath: outputFilePath,
-          manifestUrl: manifestUrl,
-          resolvedPlaylistUrl: manifest.mediaPlaylistUri.toString(),
-          displayName: fileName,
-          segmentCount: manifest.segments.length,
-        );
-        session.finalTaskId = finalTaskId;
-
-        if (options.deleteSegmentsAfterCombine) {
-          await _safeDeleteDirectory(segmentDirectoryPath);
-        }
-
-        int? outputFileSize;
-        try {
-          final outputFile = File(outputFilePath);
-          if (await outputFile.exists()) {
-            outputFileSize = await outputFile.length();
+        if (muxResult != null) {
+          primaryOutputPath = muxResult.outputFilePath;
+          attachedToContainer = true;
+          if (muxResult.deleteSidecarsAfterMux) {
+            for (final subPath in muxResult.attachedSubtitlePaths) {
+              await _safeDeleteFile(subPath);
+            }
           }
-        } catch (_) {
-          // Intentionally ignored.
         }
-
-        _emitOverallUpdate(
-          HlsOverallTaskUpdate(
-            downloadId: downloadId,
-            phase: HlsDownloadPhase.completed,
-            totalSegments: manifest.segments.length,
-            completedSegments: manifest.segments.length,
-            failedSegments: 0,
-            progress: 1.0,
-            totalExpectedFileSize:
-                outputFileSize ?? lastKnown?.totalExpectedFileSize,
-            downloadedBytes:
-                outputFileSize ??
-                lastKnown?.totalExpectedFileSize ??
-                lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
-            message: 'Completed',
-          ),
-        );
-        session.phase = HlsDownloadPhase.completed;
-      } else {
-        final lastKnown = _latestOverallUpdates[downloadId];
-        _emitOverallUpdate(
-          HlsOverallTaskUpdate(
-            downloadId: downloadId,
-            phase: HlsDownloadPhase.completed,
-            totalSegments: manifest.segments.length,
-            completedSegments: manifest.segments.length,
-            failedSegments: 0,
-            progress: 1.0,
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes:
-                lastKnown?.totalExpectedFileSize ?? lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
-            message: 'Completed',
-          ),
-        );
-        session.phase = HlsDownloadPhase.completed;
       }
+
+      _checkControlState(session, downloadId, manifest.segments.length);
+
+      // 6. Clean up temporary segment directory if stitching succeeded.
+      if (requestedOutputMode == HlsOutputMode.stitchSegments &&
+          options.deleteSegmentsAfterCombine) {
+        await _safeDeleteDirectory(hlsWorkDirectoryPath);
+        if (localPlaylistPath != null &&
+            p.isWithin(hlsWorkDirectoryPath, localPlaylistPath)) {
+          localPlaylistPath = null;
+        }
+      }
+
+      session.outputFilePath = primaryOutputPath;
+      session.playlistFilePath = localPlaylistPath;
+      session.subtitles = downloadedSubtitles;
+
+      final finalTaskId = await _storeFinalOutputTaskRecord(
+        downloadId: downloadId,
+        filePath: primaryOutputPath,
+        playlistFilePath: localPlaylistPath,
+        segmentDirectoryPath: hlsWorkDirectoryPath,
+        manifestUrl: manifestUrl,
+        resolvedPlaylistUrl: manifest.mediaPlaylistUri.toString(),
+        displayName: fileName,
+        segmentCount: manifest.segments.length,
+        outputMode: requestedOutputMode,
+        subtitles: downloadedSubtitles,
+      );
+      session.finalTaskId = finalTaskId;
+
+      int? outputFileSize;
+      try {
+        final outputFile = File(primaryOutputPath);
+        if (await outputFile.exists()) {
+          outputFileSize = await outputFile.length();
+        }
+      } catch (_) {
+        // Intentionally ignored.
+      }
+
+      session.phase = HlsDownloadPhase.completed;
+      _emitOverallUpdate(
+        HlsOverallTaskUpdate(
+          downloadId: downloadId,
+          phase: HlsDownloadPhase.completed,
+          totalSegments: manifest.segments.length,
+          completedSegments: manifest.segments.length,
+          failedSegments: 0,
+          progress: 1.0,
+          totalExpectedFileSize: outputFileSize,
+          downloadedBytes: outputFileSize,
+          totalSubtitles: downloadedSubtitles.length + subtitleFailures.length,
+          completedSubtitles: downloadedSubtitles.length,
+          message: 'Completed',
+        ),
+      );
 
       return HlsDownloadResult(
         downloadId: downloadId,
         finalTaskId: finalTaskId,
         manifestUrl: manifestUrl,
         resolvedMediaPlaylistUrl: manifest.mediaPlaylistUri.toString(),
-        segmentDirectoryPath: segmentDirectoryPath,
-        outputFilePath: outputFilePath,
+        segmentDirectoryPath: hlsWorkDirectoryPath,
+        outputFilePath: primaryOutputPath,
+        playlistFilePath: localPlaylistPath,
+        outputMode: requestedOutputMode,
         segmentCount: manifest.segments.length,
-        failedSegmentCount: batch.numFailed,
-        batch: batch,
+        failedSegmentCount: 0,
+        subtitles: List<HlsDownloadedSubtitle>.unmodifiable(
+          downloadedSubtitles,
+        ),
+        subtitleFailures: List<HlsSubtitleFailure>.unmodifiable(
+          subtitleFailures,
+        ),
+        attachedToContainer: attachedToContainer,
       );
     } on HlsDownloadException catch (error, stackTrace) {
-      if (segmentTaskIds.isNotEmpty) {
-        await _removeTemporarySegmentTaskRecords(segmentTaskIds);
-      }
-
       final isPaused = error.code == HlsErrorCode.downloadPaused;
       final isCanceled = error.code == HlsErrorCode.downloadCanceled;
 
-      if (!isPaused && !isCanceled) {
+      if (session.control == _SessionControl.delete || isCanceled) {
+        session.phase = HlsDownloadPhase.canceled;
+        await _deleteStoredArtifactsForDownload(downloadId, session);
+        await _deleteTaskRecordsByGroup(downloadId);
+        _sessions.remove(downloadId);
+      } else if (!isPaused) {
         session.phase = HlsDownloadPhase.failed;
+        if (!options.keepTempFilesOnFailure && hlsWorkDirectoryPath != null) {
+          await _safeDeleteDirectory(hlsWorkDirectoryPath);
+        }
       }
 
-      final lastKnown = _latestOverallUpdates[downloadId];
       if (!isPaused && !isCanceled) {
+        final lastKnown = _latestOverallUpdates[downloadId];
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
             downloadId: downloadId,
@@ -786,10 +941,6 @@ class HlsDownloader {
             completedSegments: lastKnown?.completedSegments ?? 0,
             failedSegments: lastKnown?.failedSegments ?? 0,
             progress: lastKnown?.progress ?? 0.0,
-            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-            downloadedBytes: lastKnown?.downloadedBytes,
-            networkSpeed: null,
-            timeRemaining: null,
             message: error.message,
             latestTaskUpdate: lastKnown?.latestTaskUpdate,
           ),
@@ -802,17 +953,8 @@ class HlsDownloader {
           stackTrace: stackTrace,
         );
       }
-      if (!isPaused &&
-          !isCanceled &&
-          !options.keepTempFilesOnFailure &&
-          segmentDirectoryPath != null) {
-        await _safeDeleteDirectory(segmentDirectoryPath);
-      }
       rethrow;
     } catch (error, stackTrace) {
-      if (segmentTaskIds.isNotEmpty) {
-        await _removeTemporarySegmentTaskRecords(segmentTaskIds);
-      }
       session.phase = HlsDownloadPhase.failed;
       final lastKnown = _latestOverallUpdates[downloadId];
       _emitOverallUpdate(
@@ -823,10 +965,6 @@ class HlsDownloader {
           completedSegments: lastKnown?.completedSegments ?? 0,
           failedSegments: lastKnown?.failedSegments ?? 0,
           progress: lastKnown?.progress ?? 0.0,
-          totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
-          downloadedBytes: lastKnown?.downloadedBytes,
-          networkSpeed: null,
-          timeRemaining: null,
           message: 'Unexpected failure in downloadToFile',
           latestTaskUpdate: lastKnown?.latestTaskUpdate,
         ),
@@ -838,8 +976,8 @@ class HlsDownloader {
         error: error,
         stackTrace: stackTrace,
       );
-      if (!options.keepTempFilesOnFailure && segmentDirectoryPath != null) {
-        await _safeDeleteDirectory(segmentDirectoryPath);
+      if (!options.keepTempFilesOnFailure && hlsWorkDirectoryPath != null) {
+        await _safeDeleteDirectory(hlsWorkDirectoryPath);
       }
       throw HlsDownloadException(
         code: HlsErrorCode.unexpected,
@@ -854,6 +992,457 @@ class HlsDownloader {
     }
   }
 
+  Future<TaskStatusUpdate> _awaitTransferWithUpdates({
+    required String downloadId,
+    required _HlsDownloadSession session,
+    required Transfer transfer,
+    required int totalSegments,
+    required HlsDownloadOptions options,
+  }) async {
+    StreamSubscription<TaskUpdate>? sub;
+    try {
+      sub = transfer.updates.listen((update) {
+        final progress = (transfer.progress ?? 0.0).clamp(0.0, 1.0);
+        final approxCompleted = (progress * totalSegments).floor().clamp(
+          0,
+          totalSegments,
+        );
+        if (update is TaskProgressUpdate) {
+          options.batchProgressCallback?.call(approxCompleted, 0);
+        }
+        _emitOverallUpdate(
+          HlsOverallTaskUpdate(
+            downloadId: downloadId,
+            phase: session.control == _SessionControl.pause
+                ? HlsDownloadPhase.paused
+                : HlsDownloadPhase.downloading,
+            totalSegments: totalSegments,
+            completedSegments: approxCompleted,
+            failedSegments: 0,
+            progress: progress,
+            networkSpeed: update is TaskProgressUpdate && update.hasNetworkSpeed
+                ? update.networkSpeed
+                : null,
+            timeRemaining:
+                update is TaskProgressUpdate && update.hasTimeRemaining
+                ? update.timeRemaining
+                : null,
+            holdReason: transfer.holdReason == TransferHoldReason.none
+                ? null
+                : transfer.holdReason,
+            message: _statusMessageForTransfer(transfer),
+            latestTaskUpdate: update,
+          ),
+        );
+      });
+      return await transfer.result;
+    } finally {
+      await sub?.cancel();
+    }
+  }
+
+  String _statusMessageForTransfer(Transfer transfer) =>
+      switch (transfer.holdReason) {
+        TransferHoldReason.offline => 'Waiting for network connection',
+        TransferHoldReason.waitingForWiFi => 'Waiting for Wi-Fi',
+        TransferHoldReason.none => 'Downloading HLS stream',
+      };
+
+  Future<
+    ({
+      List<HlsDownloadedSubtitle> subtitles,
+      List<HlsSubtitleFailure> failures,
+      List<({HlsDownloadedSubtitle subtitle, String relativePlaylistUri})>
+      playlistAttachments,
+    })
+  >
+  _downloadExternalSubtitles({
+    required String downloadId,
+    required _HlsDownloadSession session,
+    required String baseStem,
+    required String targetDirPath,
+    required List<HlsExternalSubtitle> externalSubtitles,
+    required double videoDurationSeconds,
+    required HlsDownloadOptions options,
+    required bool generateHlsPlaylists,
+  }) async {
+    final subtitles = <HlsDownloadedSubtitle>[];
+    final failures = <HlsSubtitleFailure>[];
+    final playlistAttachments =
+        <({HlsDownloadedSubtitle subtitle, String relativePlaylistUri})>[];
+
+    await Directory(targetDirPath).create(recursive: true);
+
+    for (var i = 0; i < externalSubtitles.length; i++) {
+      _checkControlState(session, downloadId, 0);
+      final extSub = externalSubtitles[i];
+      final langTag = SubtitleHelper.sanitizeTag(extSub.language, fallback: 'und');
+      final displayName = (extSub.name?.trim().isNotEmpty == true)
+          ? extSub.name!.trim()
+          : (extSub.language.trim().isNotEmpty && extSub.language != 'und'
+                ? extSub.language.toUpperCase()
+                : 'Subtitle ${i + 1}');
+      final mergedHeaders = <String, String>{
+        ...options.customHeaders,
+        ...?extSub.headers,
+      };
+
+      try {
+        final detectedFormat =
+            extSub.format ?? SubtitleHelper.detectFormat(extSub.url);
+        if (detectedFormat == HlsSubtitleFormat.hlsPlaylist) {
+          final downloadedPlaylistSub = await _downloadExternalSubtitlePlaylist(
+            downloadId: downloadId,
+            session: session,
+            index: i,
+            baseStem: baseStem,
+            langTag: langTag,
+            displayName: displayName,
+            extSub: extSub,
+            targetDirPath: targetDirPath,
+            headers: mergedHeaders,
+            options: options,
+          );
+          subtitles.add(downloadedPlaylistSub);
+          if (generateHlsPlaylists &&
+              downloadedPlaylistSub.playlistPath != null) {
+            playlistAttachments.add((
+              subtitle: downloadedPlaylistSub,
+              relativePlaylistUri: p.basename(
+                downloadedPlaylistSub.playlistPath!,
+              ),
+            ));
+          }
+          continue;
+        }
+
+        final response = await _helper.fetchWithRetry(
+          Uri.parse(extSub.url),
+          headers: mergedHeaders,
+          maxRetries: options.retryAttempts,
+          errorCode: HlsErrorCode.subtitleDownloadFailed,
+          label: 'external subtitle',
+        );
+        final rawBody = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final effectiveFormat =
+            extSub.format ??
+            SubtitleHelper.detectFormat(extSub.url, content: rawBody);
+
+        if (effectiveFormat == HlsSubtitleFormat.hlsPlaylist) {
+          final downloadedPlaylistSub = await _downloadExternalSubtitlePlaylist(
+            downloadId: downloadId,
+            session: session,
+            index: i,
+            baseStem: baseStem,
+            langTag: langTag,
+            displayName: displayName,
+            extSub: extSub,
+            targetDirPath: targetDirPath,
+            headers: mergedHeaders,
+            options: options,
+            preloadedManifestContent: rawBody,
+          );
+          subtitles.add(downloadedPlaylistSub);
+          if (generateHlsPlaylists &&
+              downloadedPlaylistSub.playlistPath != null) {
+            playlistAttachments.add((
+              subtitle: downloadedPlaylistSub,
+              relativePlaylistUri: p.basename(
+                downloadedPlaylistSub.playlistPath!,
+              ),
+            ));
+          }
+          continue;
+        }
+
+        final isSrt = effectiveFormat == HlsSubtitleFormat.srt;
+        final isVtt = effectiveFormat == HlsSubtitleFormat.vtt;
+        final outputExt = (isSrt || isVtt)
+            ? 'vtt'
+            : SubtitleHelper.extensionForFormat(effectiveFormat);
+        final outputName = '${baseStem}_ext_sub_${i}_$langTag.$outputExt';
+        final outputPath = p.join(targetDirPath, outputName);
+
+        final outputFile = File(outputPath);
+        if (isSrt) {
+          final vttContent = SubtitleHelper.srtToVtt(rawBody);
+          await _writeAtomicString(outputFile, vttContent);
+        } else if (isVtt) {
+          final normalized = rawBody.startsWith('\uFEFF')
+              ? rawBody.substring(1)
+              : rawBody;
+          await _writeAtomicString(outputFile, normalized);
+        } else {
+          await _writeAtomicBytes(outputFile, response.bodyBytes);
+        }
+
+        String? playlistPath;
+        if (generateHlsPlaylists && (isVtt || isSrt)) {
+          final playlistFileName = '${baseStem}_ext_sub_${i}_$langTag.m3u8';
+          playlistPath = p.join(targetDirPath, playlistFileName);
+          final playlistContent = SubtitleHelper.buildSingleFileVttPlaylist(
+            vttFileName: outputName,
+            durationSeconds: videoDurationSeconds,
+          );
+          await _writeAtomicString(File(playlistPath), playlistContent);
+        }
+
+        final downloadedSub = HlsDownloadedSubtitle(
+          source: HlsSubtitleSource.external,
+          language: extSub.language,
+          name: displayName,
+          format: isSrt ? HlsSubtitleFormat.vtt : effectiveFormat,
+          filePath: outputPath,
+          playlistPath: playlistPath,
+          sourceUrl: extSub.url,
+          isDefault: extSub.isDefault,
+          autoSelect: extSub.autoSelect,
+          isForced: extSub.isForced,
+          convertedToVtt: isSrt,
+        );
+        subtitles.add(downloadedSub);
+
+        if (generateHlsPlaylists && playlistPath != null) {
+          playlistAttachments.add((
+            subtitle: downloadedSub,
+            relativePlaylistUri: p.basename(playlistPath),
+          ));
+        }
+
+        _emitOverallUpdate(
+          HlsOverallTaskUpdate(
+            downloadId: downloadId,
+            phase: HlsDownloadPhase.downloadingSubtitles,
+            totalSegments: 0,
+            completedSegments: 0,
+            failedSegments: 0,
+            progress: 0.92 + (0.04 * (i + 1) / externalSubtitles.length),
+            totalSubtitles: externalSubtitles.length,
+            completedSubtitles: i + 1,
+            message: 'Downloaded subtitle ${i + 1}/${externalSubtitles.length}',
+          ),
+        );
+      } catch (error, stackTrace) {
+        if (error is HlsDownloadException &&
+            (error.code == HlsErrorCode.downloadCanceled ||
+                error.code == HlsErrorCode.downloadPaused)) {
+          rethrow;
+        }
+        final failure = HlsSubtitleFailure(
+          source: HlsSubtitleSource.external,
+          url: extSub.url,
+          language: extSub.language,
+          name: displayName,
+          message: error is HlsDownloadException
+              ? error.message
+              : 'Failed to download external subtitle: $error',
+          error: error,
+        );
+        failures.add(failure);
+        _log(
+          options: options,
+          level: HlsLogLevel.error,
+          message: failure.message,
+          error: error,
+          stackTrace: stackTrace,
+        );
+        if (options.failOnSubtitleError) {
+          throw HlsDownloadException(
+            code: HlsErrorCode.subtitleDownloadFailed,
+            message: failure.message,
+            cause: error,
+            stackTrace: stackTrace,
+          );
+        }
+      }
+    }
+
+    return (
+      subtitles: subtitles,
+      failures: failures,
+      playlistAttachments: playlistAttachments,
+    );
+  }
+
+  Future<HlsDownloadedSubtitle> _downloadExternalSubtitlePlaylist({
+    required String downloadId,
+    required _HlsDownloadSession session,
+    required int index,
+    required String baseStem,
+    required String langTag,
+    required String displayName,
+    required HlsExternalSubtitle extSub,
+    required String targetDirPath,
+    required Map<String, String> headers,
+    required HlsDownloadOptions options,
+    String? preloadedManifestContent,
+  }) async {
+    final playlistUri = Uri.parse(extSub.url);
+    final manifestContent =
+        preloadedManifestContent ??
+        utf8.decode(
+          (await _helper.fetchWithRetry(
+            playlistUri,
+            headers: headers,
+            maxRetries: options.retryAttempts,
+            errorCode: HlsErrorCode.subtitleDownloadFailed,
+            label: 'external subtitle playlist',
+          )).bodyBytes,
+          allowMalformed: true,
+        );
+
+    final parsed = M3u8Parser.parse(manifestContent, playlistUri);
+    if (parsed is! M3u8MediaPlaylist || parsed.segments.isEmpty) {
+      throw HlsDownloadException(
+        code: HlsErrorCode.subtitleDownloadFailed,
+        message: 'External subtitle playlist has no segments: ${extSub.url}',
+      );
+    }
+
+    final segmentContents = <String>[];
+    final localSegNames = <String>[];
+    final splitTarget = await Task.split(
+      filePath: p.join(targetDirPath, 'placeholder.vtt'),
+    );
+    final segTasks = <DownloadTask>[];
+
+    for (var s = 0; s < parsed.segments.length; s++) {
+      final seg = parsed.segments[s];
+      final ext = p.posix.extension(seg.uri.path);
+      final safeExt = (ext.isEmpty || ext.length > 8) ? '.vtt' : ext;
+      final segName =
+          '${baseStem}_ext_sub_${index}_${langTag}_seg_${s.toString().padLeft(4, '0')}$safeExt';
+      localSegNames.add(segName);
+      segTasks.add(
+        DownloadTask(
+          taskId: 'hls-ext-sub-$downloadId-$index-$s',
+          url: seg.uri.toString(),
+          headers: headers,
+          filename: segName,
+          directory: splitTarget.$2,
+          baseDirectory: splitTarget.$1,
+          group: downloadId,
+          retries: options.retryAttempts,
+          requiresWiFi: options.requiresWiFi,
+          priority: _effectivePriority(options),
+          stallTimeout: options.stallTimeout,
+          options: _buildTaskOptions(options),
+        ),
+      );
+    }
+
+    final transfers = await _fileDownloader.transfers.startAll(segTasks);
+    session.subtitleTransfers = [...session.subtitleTransfers, ...transfers];
+    final results = await Future.wait(transfers.map((t) => t.result));
+
+    for (var s = 0; s < results.length; s++) {
+      if (results[s].status != TaskStatus.complete) {
+        throw HlsDownloadException(
+          code: HlsErrorCode.subtitleDownloadFailed,
+          message:
+              'Failed to download subtitle segment ${s + 1}/${results.length}',
+        );
+      }
+      final segFile = File(p.join(targetDirPath, localSegNames[s]));
+      segmentContents.add(await segFile.readAsString());
+    }
+
+    final localPlaylistName = '${baseStem}_ext_sub_${index}_$langTag.m3u8';
+    final localPlaylistPath = p.join(targetDirPath, localPlaylistName);
+    final rewritten = M3u8Parser.rewriteMediaPlaylist(
+      manifestContent,
+      playlistUri,
+      segmentLocalUris: localSegNames,
+    );
+    await _writeAtomicString(File(localPlaylistPath), rewritten);
+
+    final mergedVttName = '${baseStem}_ext_sub_${index}_$langTag.vtt';
+    final mergedVttPath = p.join(targetDirPath, mergedVttName);
+    final mergedVtt = SubtitleHelper.mergeVttSegments(segmentContents);
+    await _writeAtomicString(File(mergedVttPath), mergedVtt);
+
+    return HlsDownloadedSubtitle(
+      source: HlsSubtitleSource.external,
+      language: extSub.language,
+      name: displayName,
+      format: HlsSubtitleFormat.vtt,
+      filePath: mergedVttPath,
+      playlistPath: localPlaylistPath,
+      sourceUrl: extSub.url,
+      isDefault: extSub.isDefault,
+      autoSelect: extSub.autoSelect,
+      isForced: extSub.isForced,
+      convertedToVtt: true,
+    );
+  }
+
+  Future<String> _locateLocalVideoPlaylist(String localPlaylistPath) async {
+    final content = await File(localPlaylistPath).readAsString();
+    final baseUri = Uri.file(localPlaylistPath);
+    try {
+      final parsed = M3u8Parser.parse(content, baseUri);
+      if (parsed is M3u8MasterPlaylist && parsed.variants.isNotEmpty) {
+        return parsed.variants.first.uri.toFilePath();
+      }
+    } on FormatException {
+      // Treat as media playlist directly.
+    }
+    return localPlaylistPath;
+  }
+
+  TaskOptions? _buildTaskOptions(HlsDownloadOptions options) {
+    final retryConfig = options.effectiveRetryConfig;
+    if (retryConfig == null) {
+      return null;
+    }
+    return TaskOptions(retryConfig: retryConfig);
+  }
+
+  int _effectivePriority(HlsDownloadOptions options) {
+    if (options.transferHints?.contains(TransferHint.userInitiated) == true) {
+      return 0;
+    }
+    if (options.transferHints?.contains(TransferHint.lowPriority) == true) {
+      return 10;
+    }
+    return options.priority.clamp(0, 10);
+  }
+
+  void _checkControlState(
+    _HlsDownloadSession session,
+    String downloadId,
+    int totalSegments,
+  ) {
+    if (session.control == _SessionControl.pause) {
+      session.phase = HlsDownloadPhase.paused;
+      throw const HlsDownloadException(
+        code: HlsErrorCode.downloadPaused,
+        message: 'Download paused',
+      );
+    }
+    if (session.control == _SessionControl.cancel ||
+        session.control == _SessionControl.delete) {
+      session.phase = HlsDownloadPhase.canceled;
+      _emitOverallUpdate(
+        HlsOverallTaskUpdate(
+          downloadId: downloadId,
+          phase: HlsDownloadPhase.canceled,
+          totalSegments: totalSegments,
+          completedSegments: 0,
+          failedSegments: 0,
+          progress: 0.0,
+          message: session.control == _SessionControl.delete
+              ? 'Deleted'
+              : 'Canceled',
+        ),
+      );
+      throw const HlsDownloadException(
+        code: HlsErrorCode.downloadCanceled,
+        message: 'Download canceled',
+      );
+    }
+  }
+
   StreamController<HlsOverallTaskUpdate> _overallControllerFor(
     String downloadId,
   ) {
@@ -861,7 +1450,6 @@ class HlsDownloader {
     if (existing != null && !existing.isClosed) {
       return existing;
     }
-
     late final StreamController<HlsOverallTaskUpdate> controller;
     controller = StreamController<HlsOverallTaskUpdate>.broadcast(
       onListen: () {
@@ -901,22 +1489,15 @@ class HlsDownloader {
   }
 
   Future<void> _cancelTasksForDownloadId(
-    String downloadId, {
-    Iterable<String> preferredTaskIds = const [],
-  }) async {
-    final cleanedIds = preferredTaskIds
-        .map((taskId) => taskId.trim())
-        .where((taskId) => taskId.isNotEmpty)
-        .toSet()
-        .toList();
-
+    String downloadId,
+    _HlsDownloadSession? session,
+  ) async {
     try {
-      if (cleanedIds.isNotEmpty) {
-        await _fileDownloader.cancelTasksWithIds(cleanedIds);
+      await session?.videoTransfer?.cancel();
+      for (final subTransfer in session?.subtitleTransfers ?? const []) {
+        await subTransfer.cancel();
       }
-
       await _fileDownloader.cancelAll(group: downloadId);
-
       final records = await _fileDownloader.database.allRecords(
         group: downloadId,
       );
@@ -930,44 +1511,84 @@ class HlsDownloader {
     }
   }
 
-  Future<void> _deleteStoredOutputForDownload(
+  Future<void> _deleteStoredArtifactsForDownload(
     String downloadId,
     _HlsDownloadSession? session,
   ) async {
-    final outputCandidates = <String>{};
+    final fileCandidates = <String>{};
+    final dirCandidates = <String>{};
 
-    final sessionOutput = session?.outputFilePath?.trim();
-    if (sessionOutput != null && sessionOutput.isNotEmpty) {
-      outputCandidates.add(sessionOutput);
+    if (session?.outputFilePath?.isNotEmpty == true) {
+      fileCandidates.add(session!.outputFilePath!);
+    }
+    if (session?.playlistFilePath?.isNotEmpty == true) {
+      fileCandidates.add(session!.playlistFilePath!);
+    }
+    if (session?.segmentDirectoryPath?.isNotEmpty == true) {
+      dirCandidates.add(session!.segmentDirectoryPath!);
+    }
+    for (final sub in session?.subtitles ?? const <HlsDownloadedSubtitle>[]) {
+      fileCandidates.addAll(sub.localPaths);
     }
 
-    final records = await _fileDownloader.database.allRecords(
-      group: downloadId,
-    );
-    for (final record in records) {
-      if (record.task.taskId == 'hls-final-$downloadId') {
-        try {
-          final path = await record.task.filePath();
-          if (path.trim().isNotEmpty) {
-            outputCandidates.add(path);
+    try {
+      final records = await _fileDownloader.database.allRecords(
+        group: downloadId,
+      );
+      for (final record in records) {
+        if (record.task.taskId == 'hls-final-$downloadId') {
+          try {
+            final path = await record.task.filePath();
+            if (path.trim().isNotEmpty) {
+              fileCandidates.add(path);
+            }
+          } catch (_) {
+            // Intentionally ignored.
           }
-        } catch (_) {
-          // Intentionally ignored.
+          if (record.task.metaData.isNotEmpty) {
+            try {
+              final meta = jsonDecode(record.task.metaData);
+              if (meta is Map<String, dynamic>) {
+                final playlistPath = meta['playlistFilePath'] as String?;
+                if (playlistPath != null && playlistPath.isNotEmpty) {
+                  fileCandidates.add(playlistPath);
+                }
+                final segDir = meta['segmentDirectoryPath'] as String?;
+                if (segDir != null && segDir.isNotEmpty) {
+                  dirCandidates.add(segDir);
+                }
+                final rawSubs = meta['subtitles'];
+                if (rawSubs is List) {
+                  for (final rawSub in rawSubs) {
+                    if (rawSub is Map) {
+                      final sub = HlsDownloadedSubtitle.fromJson(
+                        Map<String, dynamic>.from(rawSub),
+                      );
+                      fileCandidates.addAll(sub.localPaths);
+                    }
+                  }
+                }
+              }
+            } catch (_) {
+              // Intentionally ignored.
+            }
+          }
         }
       }
+    } catch (_) {
+      // Intentionally ignored.
     }
 
-    for (final path in outputCandidates) {
+    final appDocDir = await getApplicationDocumentsDirectory();
+    dirCandidates.add(p.join(appDocDir.path, 'hls_downloads', downloadId));
+    dirCandidates.add(p.join(appDocDir.path, 'hls_segments', downloadId));
+
+    for (final path in fileCandidates) {
       await _safeDeleteFile(path);
     }
-  }
-
-  Future<void> _safeDeleteTaskGroupArtifacts(String downloadId) async {
-    final appDocDir = await getApplicationDocumentsDirectory();
-    await _safeDeleteDirectory(
-      p.join(appDocDir.path, 'hls_segments', downloadId),
-    );
-    await _deleteTaskRecordsByGroup(downloadId);
+    for (final path in dirCandidates) {
+      await _safeDeleteDirectory(path);
+    }
   }
 
   Future<void> _deleteTaskRecordsByGroup(String group) async {
@@ -984,57 +1605,99 @@ class HlsDownloader {
     }
   }
 
-  Future<void> _removeTemporarySegmentTaskRecords(
-    Iterable<String> taskIds,
-  ) async {
-    final ids = taskIds.where((taskId) => taskId.trim().isNotEmpty).toList();
-    if (ids.isEmpty) {
-      return;
-    }
-    await _fileDownloader.database.deleteRecordsWithIds(ids);
-  }
-
   Future<String> _storeFinalOutputTaskRecord({
     required String downloadId,
     required String filePath,
+    required String? playlistFilePath,
+    required String segmentDirectoryPath,
     required String manifestUrl,
     required String resolvedPlaylistUrl,
     required String displayName,
     required int segmentCount,
+    required HlsOutputMode outputMode,
+    required List<HlsDownloadedSubtitle> subtitles,
   }) async {
     final finalTaskId = 'hls-final-$downloadId';
     final split = await Task.split(filePath: filePath);
-    final baseDirectory = split.$1;
-    final directory = split.$2;
-    final filename = split.$3;
     final outputFile = File(filePath);
+    final length = await outputFile.exists() ? await outputFile.length() : 0;
 
     final finalTask = DownloadTask(
       taskId: finalTaskId,
       url: manifestUrl,
-      filename: filename,
-      directory: directory,
-      baseDirectory: baseDirectory,
+      filename: split.$3,
+      directory: split.$2,
+      baseDirectory: split.$1,
       group: downloadId,
       displayName: displayName,
       metaData: jsonEncode({
         'type': 'hls_final_output',
         'manifestUrl': manifestUrl,
         'resolvedMediaPlaylistUrl': resolvedPlaylistUrl,
+        'playlistFilePath': playlistFilePath,
+        'segmentDirectoryPath': segmentDirectoryPath,
         'segmentCount': segmentCount,
+        'outputMode': outputMode.name,
+        'subtitles': subtitles.map((s) => s.toJson()).toList(),
       }),
     );
 
     await _fileDownloader.database.updateRecord(
-      TaskRecord(
-        finalTask,
-        TaskStatus.complete,
-        1.0,
-        await outputFile.length(),
-      ),
+      TaskRecord(finalTask, TaskStatus.complete, 1.0, length),
     );
 
     return finalTaskId;
+  }
+
+  Future<void> _moveFile(String sourcePath, String destinationPath) async {
+    final source = File(sourcePath);
+    final destination = File(destinationPath);
+    await destination.parent.create(recursive: true);
+    if (await destination.exists()) {
+      await destination.delete();
+    }
+    try {
+      await source.rename(destination.path);
+    } on FileSystemException {
+      await source.copy(destination.path);
+      await source.delete();
+    }
+  }
+
+  Future<String> _copyDirectoryContents({
+    required String sourceDir,
+    required String targetDir,
+    required String entryFileName,
+  }) async {
+    final src = Directory(sourceDir);
+    await Directory(targetDir).create(recursive: true);
+    await for (final entity in src.list(followLinks: false)) {
+      if (entity is File) {
+        final targetPath = p.join(targetDir, p.basename(entity.path));
+        await entity.copy(targetPath);
+      }
+    }
+    return p.join(targetDir, entryFileName);
+  }
+
+  Future<void> _writeAtomicString(File target, String content) async {
+    await target.parent.create(recursive: true);
+    final part = File('${target.path}.part');
+    await part.writeAsString(content, encoding: utf8, flush: true);
+    if (await target.exists()) {
+      await target.delete();
+    }
+    await part.rename(target.path);
+  }
+
+  Future<void> _writeAtomicBytes(File target, List<int> bytes) async {
+    await target.parent.create(recursive: true);
+    final part = File('${target.path}.part');
+    await part.writeAsBytes(bytes, flush: true);
+    if (await target.exists()) {
+      await target.delete();
+    }
+    await part.rename(target.path);
   }
 
   Future<void> _safeDeleteDirectory(String path) async {
@@ -1057,131 +1720,6 @@ class HlsDownloader {
     } catch (_) {
       // Intentionally ignored.
     }
-  }
-
-  void _applySegmentStatus(_SegmentTelemetry segment, TaskStatus status) {
-    segment.lastUpdated = DateTime.now();
-    switch (status) {
-      case TaskStatus.complete:
-      case TaskStatus.failed:
-      case TaskStatus.notFound:
-        segment.progress = 1.0;
-        segment.networkSpeed = null;
-        break;
-      case TaskStatus.canceled:
-      case TaskStatus.paused:
-        segment.networkSpeed = null;
-        break;
-      case TaskStatus.running:
-      case TaskStatus.enqueued:
-      case TaskStatus.waitingToRetry:
-        break;
-    }
-  }
-
-  _AggregatedTelemetry _aggregateDownloadTelemetry({
-    required Map<String, _SegmentTelemetry> segmentTelemetryByTaskId,
-    required int totalSegments,
-    required int completedSegments,
-    required int failedSegments,
-  }) {
-    if (totalSegments <= 0) {
-      return const _AggregatedTelemetry(progress: 0.0);
-    }
-
-    final segments = segmentTelemetryByTaskId.values.toList(growable: false);
-
-    double progressUnits = 0.0;
-    for (final segment in segments) {
-      progressUnits += (segment.progress.clamp(0.0, 1.0) as num).toDouble();
-    }
-
-    final completedUnitsFloor = (completedSegments + failedSegments).toDouble();
-    if (progressUnits < completedUnitsFloor) {
-      progressUnits = completedUnitsFloor;
-    }
-
-    final progress = (progressUnits / totalSegments).clamp(0.0, 1.0);
-
-    final knownSizeSegments = segments
-        .where((s) => (s.expectedFileSize ?? 0) > 0)
-        .toList();
-    final knownSizeCount = knownSizeSegments.length;
-    final knownTotalBytes = knownSizeSegments.fold<double>(
-      0.0,
-      (sum, segment) => sum + segment.expectedFileSize!.toDouble(),
-    );
-
-    final averageSegmentSize = knownSizeCount > 0
-        ? knownTotalBytes / knownSizeCount
-        : null;
-
-    int? estimatedTotalBytes;
-    if (knownSizeCount == totalSegments) {
-      estimatedTotalBytes = knownTotalBytes.round();
-    } else if (averageSegmentSize != null) {
-      estimatedTotalBytes =
-          (knownTotalBytes +
-                  (totalSegments - knownSizeCount) * averageSegmentSize)
-              .round();
-    }
-
-    double downloadedBytesEstimate = 0.0;
-    for (final segment in segments) {
-      final segmentProgress = (segment.progress.clamp(0.0, 1.0) as num)
-          .toDouble();
-      final expectedSize = segment.expectedFileSize;
-      if (expectedSize != null && expectedSize > 0) {
-        downloadedBytesEstimate += expectedSize * segmentProgress;
-      } else if (averageSegmentSize != null) {
-        downloadedBytesEstimate += averageSegmentSize * segmentProgress;
-      }
-    }
-
-    int? downloadedBytes;
-    if (estimatedTotalBytes != null) {
-      final clampedDownloaded = downloadedBytesEstimate.clamp(
-        0.0,
-        estimatedTotalBytes.toDouble(),
-      );
-      downloadedBytes = clampedDownloaded.round();
-    }
-
-    final now = DateTime.now();
-    double totalNetworkSpeed = 0.0;
-    bool hasNetworkSpeed = false;
-    for (final segment in segments) {
-      final speed = segment.networkSpeed;
-      final isFresh =
-          now.difference(segment.lastUpdated).inMilliseconds <= 2500;
-      if (speed != null && speed > 0 && segment.progress < 1.0 && isFresh) {
-        totalNetworkSpeed += speed;
-        hasNetworkSpeed = true;
-      }
-    }
-
-    final networkSpeed = hasNetworkSpeed ? totalNetworkSpeed : null;
-
-    Duration? timeRemaining;
-    if (estimatedTotalBytes != null &&
-        downloadedBytes != null &&
-        networkSpeed != null &&
-        networkSpeed > 0) {
-      final remainingBytes = (estimatedTotalBytes - downloadedBytes).clamp(
-        0,
-        estimatedTotalBytes,
-      );
-      final seconds = (remainingBytes / networkSpeed).ceil();
-      timeRemaining = Duration(seconds: seconds < 0 ? 0 : seconds);
-    }
-
-    return _AggregatedTelemetry(
-      progress: (progress as num).toDouble(),
-      totalExpectedFileSize: estimatedTotalBytes,
-      downloadedBytes: downloadedBytes,
-      networkSpeed: networkSpeed,
-      timeRemaining: timeRemaining,
-    );
   }
 
   void _log({
