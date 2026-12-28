@@ -282,6 +282,7 @@ class HlsDownloadOptions {
     this.preferredAudioLanguage,
     this.combineSegments = true,
     this.outputMode,
+    this.fallbackToLocalPlaylist = false,
     this.deleteSegmentsAfterCombine = true,
     this.keepTempFilesOnFailure = false,
     this.outputFileExtension = 'mp4',
@@ -334,6 +335,12 @@ class HlsDownloadOptions {
   ///   AES-128 when needed) into a single file and saves/attaches subtitles via
   ///   sidecar files and/or [subtitleMuxer].
   final HlsOutputMode? outputMode;
+
+  /// When `true` and [effectiveOutputMode] is [HlsOutputMode.stitchSegments],
+  /// automatically falls back to [HlsOutputMode.localPlaylist] (into a
+  /// per-download subdirectory under [outputDirectoryPath]) if the stream has
+  /// separate demuxed audio renditions and no [subtitleMuxer] is provided.
+  final bool fallbackToLocalPlaylist;
 
   final bool deleteSegmentsAfterCombine;
   final bool keepTempFilesOnFailure;
@@ -450,6 +457,7 @@ class HlsDownloadOptions {
     String? preferredAudioLanguage,
     bool? combineSegments,
     HlsOutputMode? outputMode,
+    bool? fallbackToLocalPlaylist,
     bool? deleteSegmentsAfterCombine,
     bool? keepTempFilesOnFailure,
     String? outputFileExtension,
@@ -484,6 +492,8 @@ class HlsDownloadOptions {
           preferredAudioLanguage ?? this.preferredAudioLanguage,
       combineSegments: combineSegments ?? this.combineSegments,
       outputMode: outputMode ?? this.outputMode,
+      fallbackToLocalPlaylist:
+          fallbackToLocalPlaylist ?? this.fallbackToLocalPlaylist,
       deleteSegmentsAfterCombine:
           deleteSegmentsAfterCombine ?? this.deleteSegmentsAfterCombine,
       keepTempFilesOnFailure:

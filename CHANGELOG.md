@@ -1,3 +1,20 @@
+## 0.3.1
+
+* Added `HlsProgressEstimator` so `HlsOverallTaskUpdate` reliably reports `totalExpectedFileSize`, `downloadedBytes`, `networkSpeed` (MB/s), and `timeRemaining` throughout `HlsDownloadPhase.downloading` across Android, iOS, macOS, Windows, and Linux (combining manifest bitrate × duration, live disk bytes from each platform's exact `LogicalTask` working directory using Android SHA-256, iOS regex sanitization, and desktop FNV-1a, normalized asset progress weights, EMA speed smoothing with stall decay, and fallback to native `TaskProgressUpdate` telemetry).
+* Resolved the `LogicalTask` app-support root via `Task.baseDirectoryPath(BaseDirectory.applicationSupport)` (falling back to `getApplicationSupportDirectory()`) so live disk scanning matches `background_downloader` across platforms.
+* Avoided projecting `totalExpectedFileSize == downloadedBytes` early before asset progress reaches 10%, preventing misleading totals during the start of a download.
+* Stopped seeding `HlsProgressEstimator` from peak `#EXT-X-STREAM-INF:BANDWIDTH` (using `AVERAGE-BANDWIDTH` only), and replaced any unmeasured initial estimate immediately on the first real disk-based projection instead of blending it with the inflated seed.
+* Fixed `downloadToFile` hanging forever when paused (`TaskStatus.paused` is non-final in `background_downloader`, so `transfer.result` never resolved), which previously leaked caller concurrency slots and blocked queued downloads.
+* Added `HlsDownloadOptions.fallbackToLocalPlaylist` (defaults to `false`) so callers requesting `HlsOutputMode.stitchSegments` can automatically fall back to `HlsOutputMode.localPlaylist` inside a per-download subdirectory when a stream has separate demuxed audio renditions and no `subtitleMuxer` is supplied.
+* Measured the full output directory size for `localPlaylist` completion events instead of only the `.m3u8` playlist file length.
+* Added a 1-second telemetry refresh timer during active downloads so speed, size, and ETA continue updating even when `background_downloader` throttles `TaskProgressUpdate` events.
+* Preserved `totalSegments`, `completedSegments`, `totalExpectedFileSize`, and `downloadedBytes` across `downloadingSubtitles`, `combining`, `attachingSubtitles`, `paused`, and `failed` phases.
+* Fixed external HLS subtitle playlist downloads to fall back cleanly to `hls_downloads/<downloadId>/ext_sub_<index>` when `outputDirectoryPath` is outside standard `BaseDirectory` roots, and emit completion progress for playlist-based external subtitles too.
+* Cleaned up duplicate temporary HLS directory contents after copying to a custom `outputDirectoryPath` in `HlsOutputMode.localPlaylist` mode.
+* Fixed RFC 8216 `DEFAULT=YES` conflicts when attaching external subtitles to a playlist that already has a default subtitle rendition in the same `GROUP-ID`.
+* Hardened `SubtitleHelper.srtToVtt` to zero-pad single-digit hours and strip SSA/SRT override tags (e.g. `{\an8}`).
+* Hardened `SubtitleHelper.extractInternalSubtitles` and external subtitle playlist merging to decode non-UTF-8 bytes safely (`allowMalformed: true`), preserve original remote `sourceUrl`s for internal renditions, reject empty/HTML error-page bodies via `validateSubtitleContent`, and adjust cue timestamps when `X-TIMESTAMP-MAP` resets across WebVTT segments.
+
 ## 0.3.0
 
 * Upgraded `background_downloader` dependency to `^9.8.1` (requires Dart `>=3.13.0` and Flutter `>=3.47.0`).

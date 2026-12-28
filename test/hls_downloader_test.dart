@@ -177,18 +177,21 @@ chunk_1.ts
       expect(options.subtitlePolicy, HlsSubtitlePolicy.alwaysDownloadBoth);
       expect(options.effectiveSubtitleSelection, HlsSubtitleSelection.all);
       expect(options.effectiveOutputMode, HlsOutputMode.stitchSegments);
+      expect(options.fallbackToLocalPlaylist, false);
       expect(options.effectiveRetryConfig, isNotNull);
 
       final updated = options.copyWith(
         retryAttempts: 5,
         outputFileExtension: 'ts',
         outputMode: HlsOutputMode.localPlaylist,
+        fallbackToLocalPlaylist: true,
         subtitleLanguages: const ['en', 'es'],
       );
 
       expect(updated.retryAttempts, 5);
       expect(updated.outputFileExtension, 'ts');
       expect(updated.effectiveOutputMode, HlsOutputMode.localPlaylist);
+      expect(updated.fallbackToLocalPlaylist, true);
       expect(
         updated.effectiveSubtitleSelection,
         HlsSubtitleSelection.selectedLanguages,
@@ -546,6 +549,321 @@ video_video.m3u8
         internalLanguages: const [],
       );
       expect(internalOnly, isEmpty);
+    });
+
+    test('srtToVtt pads single-digit hours and strips SSA override tags', () {
+      const srt = '1\n0:01:02,345 --> 0:01:05,678\n{\\an8}Top subtitle\n';
+      final vtt = SubtitleHelper.srtToVtt(srt);
+      expect(vtt, contains('00:01:02.345 --> 00:01:05.678'));
+      expect(vtt, contains('Top subtitle'));
+      expect(vtt, isNot(contains('{\\an8}')));
+    });
+
+    test('validateSubtitleContent rejects empty and HTML error bodies', () {
+      expect(
+        SubtitleHelper.validateSubtitleContent('   ', HlsSubtitleFormat.vtt),
+        isNotNull,
+      );
+      expect(
+        SubtitleHelper.validateSubtitleContent(
+          '<!DOCTYPE html><html><body>403 Forbidden</body></html>',
+          HlsSubtitleFormat.vtt,
+        ),
+        isNotNull,
+      );
+      expect(
+        SubtitleHelper.validateSubtitleContent(
+          'WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi',
+          HlsSubtitleFormat.vtt,
+        ),
+        isNull,
+      );
+      expect(
+        SubtitleHelper.validateSubtitleContent(
+          '1\n00:00:01,000 --> 00:00:02,000\nHi',
+          HlsSubtitleFormat.srt,
+        ),
+        isNull,
+      );
+    });
+
+    test('mergeVttSegments shifts resetting X-TIMESTAMP-MAP offsets', () {
+      final merged = SubtitleHelper.mergeVttSegments([
+        'WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n'
+            '00:00:01.000 --> 00:00:04.000\nFirst\n',
+        'WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:1800000,LOCAL:00:00:00.000\n\n'
+            '00:00:01.000 --> 00:00:03.000\nSecond\n',
+      ]);
+
+      expect(merged, contains('00:00:01.000 --> 00:00:04.000'));
+      // 900000 ticks at 90kHz = +10s shift.
+      expect(merged, contains('00:00:11.000 --> 00:00:13.000'));
+      expect(merged, contains('Second'));
+    });
+
+    test('prevents duplicate DEFAULT=YES when attaching external subtitles',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('hls_sub_default');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final masterPath = p.join(tempDir.path, 'video.m3u8');
+      await File(masterPath).writeAsString('''
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="video_sub_0.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,SUBTITLES="subs"
+video_video.m3u8
+''');
+
+      await SubtitleHelper.attachExternalSubtitlesToPlaylist(
+        playlistPath: masterPath,
+        externalEntries: const [
+          (
+            subtitle: HlsDownloadedSubtitle(
+              source: HlsSubtitleSource.external,
+              language: 'es',
+              name: 'Spanish',
+              format: HlsSubtitleFormat.vtt,
+              isDefault: true,
+            ),
+            relativePlaylistUri: 'video_ext_sub_0_es.m3u8',
+          ),
+        ],
+      );
+
+      final updated = await File(masterPath).readAsString();
+      expect('DEFAULT=YES'.allMatches(updated).length, 1);
+      expect(updated, contains('NAME="Spanish",LANGUAGE="es",DEFAULT=NO'));
+    });
+
+    test('extractInternalSubtitles handles non-UTF-8 bytes and preserves remote sourceUrl',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('hls_sub_latin1');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      // Valid UTF-8 header + Latin-1 byte (0xE9 = 'é').
+      await File(p.join(tempDir.path, 'sub_0_seg_0.vtt')).writeAsBytes([
+        ...'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nCaf'.codeUnits,
+        0xE9,
+        0x0A,
+      ]);
+      await File(p.join(tempDir.path, 'video_sub_0.m3u8')).writeAsString('''
+#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXTINF:2.0,
+sub_0_seg_0.vtt
+#EXT-X-ENDLIST
+''');
+      final masterPath = p.join(tempDir.path, 'video.m3u8');
+      await File(masterPath).writeAsString('''
+#EXTM3U
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="French",LANGUAGE="fr",DEFAULT=YES,AUTOSELECT=YES,URI="video_sub_0.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,SUBTITLES="subs"
+video_video.m3u8
+''');
+
+      final subs = await SubtitleHelper.extractInternalSubtitles(
+        masterPlaylistPath: masterPath,
+        originalSubtitleRenditions: [
+          HlsMediaRendition(
+            type: 'SUBTITLES',
+            groupId: 'subs',
+            name: 'French',
+            language: 'fr',
+            uri: Uri.parse('https://cdn.example.com/subs/fr.m3u8'),
+          ),
+        ],
+      );
+
+      expect(subs.length, 1);
+      expect(subs.first.sourceUrl, 'https://cdn.example.com/subs/fr.m3u8');
+      expect(subs.first.filePath, isNotNull);
+    });
+  });
+
+  group('HlsProgressEstimator', () {
+    test('estimates totalExpectedFileSize from bitrate and duration immediately',
+        () {
+      final estimator = HlsProgressEstimator(
+        totalSegments: 10,
+        totalDurationSeconds: 100.0,
+        estimatedBitrateBps: 800000, // 100 KB/s * 100s = 10,000,000 bytes
+      );
+
+      expect(estimator.totalExpectedFileSize, 10000000);
+      final sample = estimator.sample(progress: 0.25);
+      expect(sample.totalExpectedFileSize, 10000000);
+      expect(sample.downloadedBytes, 2500000);
+    });
+
+    test('computes smoothed EMA networkSpeed (MB/s) and timeRemaining', () {
+      var now = DateTime.utc(2026, 1, 1, 0, 0, 0);
+      final estimator = HlsProgressEstimator(
+        totalSegments: 10,
+        totalDurationSeconds: 100.0,
+        estimatedBitrateBps: 800000, // 10,000,000 bytes total
+        now: () => now,
+      );
+
+      estimator.sample(progress: 0.10, diskBytes: 1000000);
+      now = now.add(const Duration(seconds: 1));
+      final tick = estimator.sample(progress: 0.30, diskBytes: 3000000);
+
+      // 2,000,000 bytes in 1,000,000 micros = 2.0 MB/s.
+      expect(tick.downloadedBytes, 3000000);
+      expect(tick.networkSpeed, closeTo(2.0, 0.001));
+      expect(tick.timeRemaining, isNotNull);
+      expect(tick.timeRemaining!.inSeconds, greaterThan(0));
+    });
+
+    test('falls back to scaled mobile expectedFileSize and native speed', () {
+      final estimator = HlsProgressEstimator(totalSegments: 5);
+      final tick = estimator.sample(
+        progress: 0.2,
+        updateExpectedFileSize: 2000000,
+        updateNetworkSpeed: 1.5,
+      );
+
+      expect(tick.totalExpectedFileSize, 10000000);
+      expect(tick.downloadedBytes, 2000000);
+      expect(tick.networkSpeed, closeTo(1.5, 0.001));
+      expect(tick.timeRemaining, isNotNull);
+      expect(tick.timeRemaining!.inMilliseconds, closeTo(5333, 50));
+    });
+
+    test('measures bytes inside directory and builds logical task work path',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('hls_bytes_test');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      await File(p.join(tempDir.path, 'a.ts')).writeAsBytes([1, 2, 3, 4]);
+      await File(p.join(tempDir.path, 'b.ts')).writeAsBytes([5, 6, 7]);
+      final bytes = await HlsProgressEstimator.measureDirectoryBytes(
+        tempDir.path,
+      );
+      expect(bytes, 7);
+
+      final workPath = HlsProgressEstimator.logicalTaskWorkDirectoryPath(
+        appSupportPath: '/data/app_support',
+        taskId: 'hls-task-123',
+        isAndroid: false,
+        isIOS: false,
+      );
+      expect(
+        workPath,
+        startsWith(
+          p.join(
+            '/data/app_support',
+            'background_downloader',
+            'logical_tasks',
+            'hls-task-123_',
+          ),
+        ),
+      );
+      expect(workPath, endsWith(p.join('work')));
+
+      // Verify Android uses SHA-256 first 12 bytes (24 hex chars)
+      // sha256("hls-task-123")[0..12]
+      final androidPath = HlsProgressEstimator.logicalTaskWorkDirectoryPath(
+        appSupportPath: '/data/app_support',
+        taskId: 'hls-task-123',
+        isAndroid: true,
+        isIOS: false,
+      );
+      expect(
+        p.basename(p.dirname(androidPath)),
+        'hls-task-123_96162c9822b906ea0bf61f32',
+      );
+
+      // Verify iOS uses regex-sanitized taskId without hash suffix
+      final iosPath = HlsProgressEstimator.logicalTaskWorkDirectoryPath(
+        appSupportPath: '/data/app_support',
+        taskId: 'hls-task:123',
+        isAndroid: false,
+        isIOS: true,
+      );
+      expect(
+        iosPath,
+        p.join(
+          '/data/app_support',
+          'background_downloader',
+          'logical_tasks',
+          'hls-task_123',
+          'work',
+        ),
+      );
+    });
+
+    test('normalizes asset progress offset and avoids false 100% total early',
+        () {
+      final estimator = HlsProgressEstimator(
+        totalSegments: 10,
+        assetProgressStart: 0.06,
+        assetProgressSpan: 0.90,
+      );
+
+      // Before effectiveFraction reaches 0.10 (progress < 0.15), keep
+      // totalExpectedFileSize null instead of setting total == diskBytes or
+      // amplifying tiny early segments.
+      final early = estimator.sample(progress: 0.12, diskBytes: 200000);
+      expect(early.downloadedBytes, 200000);
+      expect(early.totalExpectedFileSize, isNull);
+
+      // At progress = 0.51 -> effectiveFraction = (0.51 - 0.06) / 0.90 = 0.50.
+      final mid = estimator.sample(progress: 0.51, diskBytes: 5000000);
+      expect(mid.downloadedBytes, 5000000);
+      expect(mid.totalExpectedFileSize, 10000000);
+    });
+
+    test('replaces inflated seeded estimate immediately on first real projection',
+        () {
+      // Seeded with a huge estimate (e.g. 1.5 GB)
+      final estimator = HlsProgressEstimator(
+        totalSegments: 100,
+        totalDurationSeconds: 1500.0,
+        estimatedBitrateBps: 8000000, // 1.5 GB
+        assetProgressStart: 0.06,
+        assetProgressSpan: 0.90,
+      );
+      expect(estimator.totalExpectedFileSize, 1500000000);
+
+      // First real disk-based projection at 10% asset progress (progress = 0.15)
+      // 20 MB downloaded at 10% -> actual total ~200 MB, NOT blended toward 1.5 GB.
+      final measured = estimator.sample(progress: 0.15, diskBytes: 20000000);
+      expect(measured.totalExpectedFileSize, 200000000);
+    });
+
+    test('decays networkSpeed and clears ETA during prolonged stalls', () {
+      var now = DateTime.utc(2026, 1, 1, 0, 0, 0);
+      final estimator = HlsProgressEstimator(
+        totalSegments: 10,
+        totalDurationSeconds: 100.0,
+        estimatedBitrateBps: 800000,
+        now: () => now,
+      );
+
+      estimator.sample(progress: 0.10, diskBytes: 1000000);
+      now = now.add(const Duration(seconds: 1));
+      final active = estimator.sample(progress: 0.30, diskBytes: 3000000);
+      expect(active.networkSpeed, closeTo(2.0, 0.001));
+      expect(active.timeRemaining, isNotNull);
+
+      // 5s stall with no new bytes -> speed decays by half.
+      now = now.add(const Duration(seconds: 5));
+      final stalled = estimator.sample(progress: 0.30, diskBytes: 3000000);
+      expect(stalled.networkSpeed, closeTo(1.0, 0.001));
     });
   });
 }

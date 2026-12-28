@@ -12,11 +12,31 @@ class SubtitleHelper {
   const SubtitleHelper._();
 
   static final RegExp _srtTimingPattern = RegExp(
-    r'(\d{1,2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}),(\d{3})',
+    r'(\d{1,2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2}),(\d{3})',
   );
 
   static final RegExp _shortSrtTimingPattern = RegExp(
     r'(\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}),(\d{3})',
+  );
+
+  static final RegExp _vttTimingPattern = RegExp(
+    r'(\d{1,2}):(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})\.(\d{3})',
+  );
+
+  static final RegExp _shortVttTimingPattern = RegExp(
+    r'(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(\d{2}):(\d{2})\.(\d{3})',
+  );
+
+  static final RegExp _ssaOverrideTagPattern = RegExp(r'\{\\[^}]*\}');
+
+  static final RegExp _htmlErrorPattern = RegExp(
+    r'^\s*(<!doctype\s+html|<html\b|<head\b|<body\b)',
+    caseSensitive: false,
+  );
+
+  static final RegExp _mpegTsPattern = RegExp(r'MPEGTS:(\d+)');
+  static final RegExp _localMapPattern = RegExp(
+    r'LOCAL:(\d{1,2}:\d{2}:\d{2}\.\d{3})',
   );
 
   /// Detects a subtitle's format from its URL path (and optional body sniffing).
@@ -114,6 +134,37 @@ class SubtitleHelper {
     return cleaned.isEmpty ? fallback : cleaned;
   }
 
+  /// Validates that downloaded subtitle [content] is non-empty and not an HTML
+  /// error/login page masquerading as a subtitle file.
+  ///
+  /// Returns an error message describing the problem, or `null` if valid.
+  static String? validateSubtitleContent(
+    String content,
+    HlsSubtitleFormat format,
+  ) {
+    final trimmed = _stripBom(content).trim();
+    if (trimmed.isEmpty) {
+      return 'Downloaded subtitle content is empty';
+    }
+
+    if (format != HlsSubtitleFormat.ttml &&
+        _htmlErrorPattern.hasMatch(trimmed)) {
+      return 'Downloaded subtitle response appears to be HTML rather than subtitle data';
+    }
+
+    if (format == HlsSubtitleFormat.vtt) {
+      if (!trimmed.startsWith('WEBVTT') && !trimmed.contains('-->')) {
+        return 'Downloaded WebVTT subtitle is missing WEBVTT header and cue timings';
+      }
+    } else if (format == HlsSubtitleFormat.srt) {
+      if (!trimmed.contains('-->')) {
+        return 'Downloaded SRT subtitle is missing cue timings';
+      }
+    }
+
+    return null;
+  }
+
   /// Converts SubRip (`.srt`) content to valid WebVTT (`.vtt`) content.
   static String srtToVtt(String srtContent) {
     final normalized = _normalizeNewlines(_stripBom(srtContent));
@@ -153,6 +204,9 @@ class SubtitleHelper {
       }
 
       cueLines[0] = _convertSrtTimingLineToVtt(cueLines[0]);
+      for (var i = 1; i < cueLines.length; i++) {
+        cueLines[i] = cueLines[i].replaceAll(_ssaOverrideTagPattern, '');
+      }
       if (wroteCue) {
         buffer.writeln();
       }
@@ -169,7 +223,10 @@ class SubtitleHelper {
     if (_srtTimingPattern.hasMatch(line)) {
       return line.replaceAllMapped(
         _srtTimingPattern,
-        (m) => '${m.group(1)}.${m.group(2)} --> ${m.group(3)}.${m.group(4)}',
+        (m) =>
+            '${m.group(1)!.padLeft(2, '0')}:${m.group(2)}:${m.group(3)}.${m.group(4)} '
+            '--> '
+            '${m.group(5)!.padLeft(2, '0')}:${m.group(6)}:${m.group(7)}.${m.group(8)}',
       );
     }
     if (_shortSrtTimingPattern.hasMatch(line)) {
@@ -179,16 +236,30 @@ class SubtitleHelper {
             '00:${m.group(1)}.${m.group(2)} --> 00:${m.group(3)}.${m.group(4)}',
       );
     }
+    if (_vttTimingPattern.hasMatch(line)) {
+      return line.replaceAllMapped(
+        _vttTimingPattern,
+        (m) =>
+            '${m.group(1)!.padLeft(2, '0')}:${m.group(2)}:${m.group(3)}.${m.group(4)} '
+            '--> '
+            '${m.group(5)!.padLeft(2, '0')}:${m.group(6)}:${m.group(7)}.${m.group(8)}',
+      );
+    }
     return line;
   }
 
   /// Merges multiple WebVTT segment bodies into a single standalone WebVTT file,
-  /// stripping duplicate `WEBVTT`/`X-TIMESTAMP-MAP` headers and deduplicating
+  /// stripping duplicate `WEBVTT`/`X-TIMESTAMP-MAP` headers, adjusting cue
+  /// timestamps when `X-TIMESTAMP-MAP` resets per segment, and deduplicating
   /// consecutive identical cues across segment boundaries.
   static String mergeVttSegments(List<String> segments) {
     final buffer = StringBuffer('WEBVTT\n\n');
     String? lastCueBlock;
     var wroteCue = false;
+
+    int? baseMpegTs;
+    int? baseLocalMs;
+    int? lastCueEndMs;
 
     for (final rawSegment in segments) {
       final normalized = _normalizeNewlines(_stripBom(rawSegment)).trim();
@@ -196,33 +267,213 @@ class SubtitleHelper {
         continue;
       }
 
-      final blocks = normalized.split(RegExp(r'\n{2,}'));
-      for (final rawBlock in blocks) {
+      int? segMpegTs;
+      int? segLocalMs;
+      final headerBlocks = normalized.split(RegExp(r'\n{2,}'));
+      for (final rawBlock in headerBlocks) {
+        final block = rawBlock.trim();
+        if (block.startsWith('WEBVTT') || block.startsWith('X-TIMESTAMP-MAP')) {
+          final mpegMatch = _mpegTsPattern.firstMatch(block);
+          if (mpegMatch != null) {
+            segMpegTs ??= int.tryParse(mpegMatch.group(1)!);
+          }
+          final localMatch = _localMapPattern.firstMatch(block);
+          if (localMatch != null) {
+            segLocalMs ??= _parseTimestampMs(localMatch.group(1)!);
+          }
+        }
+      }
+
+      if (baseMpegTs == null && segMpegTs != null) {
+        baseMpegTs = segMpegTs;
+        baseLocalMs = segLocalMs ?? 0;
+      }
+
+      // Compute potential offset only when MPEGTS actually advanced relative to
+      // the first segment AND the first cue timestamp reset below the previous
+      // segment's end time.
+      var segmentOffsetMs = 0;
+      if (baseMpegTs != null &&
+          segMpegTs != null &&
+          segMpegTs != baseMpegTs) {
+        final candidateOffsetMs =
+            ((segMpegTs - baseMpegTs) / 90.0).round() -
+            ((segLocalMs ?? 0) - (baseLocalMs ?? 0));
+        if (candidateOffsetMs > 0 && lastCueEndMs != null) {
+          final firstCueStartMs = _findFirstCueStartMs(headerBlocks);
+          if (firstCueStartMs != null && firstCueStartMs < lastCueEndMs) {
+            segmentOffsetMs = candidateOffsetMs;
+          }
+        }
+      }
+
+      for (final rawBlock in headerBlocks) {
         final block = rawBlock.trim();
         if (block.isEmpty) {
           continue;
         }
-        // Skip segment-level WEBVTT header blocks and STYLE/REGION? Keep STYLE
-        // only if first segment; skip redundant WEBVTT/X-TIMESTAMP-MAP headers.
         if (block.startsWith('WEBVTT')) {
           continue;
         }
         if (block.startsWith('X-TIMESTAMP-MAP')) {
           continue;
         }
-        if (block == lastCueBlock) {
+
+        final adjustedBlock = segmentOffsetMs > 0
+            ? _shiftCueBlockTimestamps(block, segmentOffsetMs)
+            : block;
+
+        final cueEndMs = _findCueEndMs(adjustedBlock);
+        if (cueEndMs != null &&
+            (lastCueEndMs == null || cueEndMs > lastCueEndMs)) {
+          lastCueEndMs = cueEndMs;
+        }
+
+        if (adjustedBlock == lastCueBlock) {
           continue;
         }
-        lastCueBlock = block;
+        lastCueBlock = adjustedBlock;
         if (wroteCue) {
           buffer.writeln();
         }
-        buffer.writeln(block);
+        buffer.writeln(adjustedBlock);
         wroteCue = true;
       }
     }
 
     return buffer.toString();
+  }
+
+  static int? _findFirstCueStartMs(List<String> blocks) {
+    for (final rawBlock in blocks) {
+      final block = rawBlock.trim();
+      if (block.startsWith('WEBVTT') ||
+          block.startsWith('X-TIMESTAMP-MAP') ||
+          block.startsWith('NOTE')) {
+        continue;
+      }
+      final full = _vttTimingPattern.firstMatch(block);
+      if (full != null) {
+        return _parsePartsMs(
+          int.parse(full.group(1)!),
+          int.parse(full.group(2)!),
+          int.parse(full.group(3)!),
+          int.parse(full.group(4)!),
+        );
+      }
+      final short = _shortVttTimingPattern.firstMatch(block);
+      if (short != null) {
+        return _parsePartsMs(
+          0,
+          int.parse(short.group(1)!),
+          int.parse(short.group(2)!),
+          int.parse(short.group(3)!),
+        );
+      }
+    }
+    return null;
+  }
+
+  static int? _findCueEndMs(String block) {
+    final full = _vttTimingPattern.firstMatch(block);
+    if (full != null) {
+      return _parsePartsMs(
+        int.parse(full.group(5)!),
+        int.parse(full.group(6)!),
+        int.parse(full.group(7)!),
+        int.parse(full.group(8)!),
+      );
+    }
+    final short = _shortVttTimingPattern.firstMatch(block);
+    if (short != null) {
+      return _parsePartsMs(
+        0,
+        int.parse(short.group(4)!),
+        int.parse(short.group(5)!),
+        int.parse(short.group(6)!),
+      );
+    }
+    return null;
+  }
+
+  static String _shiftCueBlockTimestamps(String block, int offsetMs) {
+    final lines = block.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (!lines[i].contains('-->')) {
+        continue;
+      }
+      if (_vttTimingPattern.hasMatch(lines[i])) {
+        lines[i] = lines[i].replaceAllMapped(_vttTimingPattern, (m) {
+          final start =
+              _parsePartsMs(
+                int.parse(m.group(1)!),
+                int.parse(m.group(2)!),
+                int.parse(m.group(3)!),
+                int.parse(m.group(4)!),
+              ) +
+              offsetMs;
+          final end =
+              _parsePartsMs(
+                int.parse(m.group(5)!),
+                int.parse(m.group(6)!),
+                int.parse(m.group(7)!),
+                int.parse(m.group(8)!),
+              ) +
+              offsetMs;
+          return '${_formatTimestampMs(start)} --> ${_formatTimestampMs(end)}';
+        });
+      } else if (_shortVttTimingPattern.hasMatch(lines[i])) {
+        lines[i] = lines[i].replaceAllMapped(_shortVttTimingPattern, (m) {
+          final start =
+              _parsePartsMs(
+                0,
+                int.parse(m.group(1)!),
+                int.parse(m.group(2)!),
+                int.parse(m.group(3)!),
+              ) +
+              offsetMs;
+          final end =
+              _parsePartsMs(
+                0,
+                int.parse(m.group(4)!),
+                int.parse(m.group(5)!),
+                int.parse(m.group(6)!),
+              ) +
+              offsetMs;
+          return '${_formatTimestampMs(start)} --> ${_formatTimestampMs(end)}';
+        });
+      }
+      break;
+    }
+    return lines.join('\n');
+  }
+
+  static int? _parseTimestampMs(String ts) {
+    final match = RegExp(r'^(\d{1,2}):(\d{2}):(\d{2})\.(\d{3})$').firstMatch(ts);
+    if (match == null) {
+      return null;
+    }
+    return _parsePartsMs(
+      int.parse(match.group(1)!),
+      int.parse(match.group(2)!),
+      int.parse(match.group(3)!),
+      int.parse(match.group(4)!),
+    );
+  }
+
+  static int _parsePartsMs(int hours, int minutes, int seconds, int millis) =>
+      (((hours * 60) + minutes) * 60 + seconds) * 1000 + millis;
+
+  static String _formatTimestampMs(int totalMs) {
+    final clamped = totalMs < 0 ? 0 : totalMs;
+    final hours = clamped ~/ 3600000;
+    final minutes = (clamped % 3600000) ~/ 60000;
+    final seconds = (clamped % 60000) ~/ 1000;
+    final millis = clamped % 1000;
+    return '${hours.toString().padLeft(2, '0')}:'
+        '${minutes.toString().padLeft(2, '0')}:'
+        '${seconds.toString().padLeft(2, '0')}.'
+        '${millis.toString().padLeft(3, '0')}';
   }
 
   /// Builds a VOD HLS WebVTT media playlist referencing a single local `.vtt`
@@ -252,13 +503,17 @@ class SubtitleHelper {
   static Future<List<HlsDownloadedSubtitle>> extractInternalSubtitles({
     required String masterPlaylistPath,
     bool mergeSegmentsToVttFile = true,
+    List<HlsMediaRendition> originalSubtitleRenditions = const [],
   }) async {
     final masterFile = File(masterPlaylistPath);
     if (!await masterFile.exists()) {
       return const [];
     }
 
-    final masterContent = await masterFile.readAsString();
+    final masterContent = utf8.decode(
+      await masterFile.readAsBytes(),
+      allowMalformed: true,
+    );
     final masterDir = masterFile.parent.path;
     final baseUri = Uri.file(masterPlaylistPath);
 
@@ -275,6 +530,7 @@ class SubtitleHelper {
 
     final results = <HlsDownloadedSubtitle>[];
     final stem = p.basenameWithoutExtension(masterPlaylistPath);
+    var subOrdinal = 0;
 
     for (var i = 0; i < parsed.mediaRenditions.length; i++) {
       final rendition = parsed.mediaRenditions[i];
@@ -288,6 +544,7 @@ class SubtitleHelper {
         masterDir,
       );
       if (localPlaylistPath == null || !await File(localPlaylistPath).exists()) {
+        subOrdinal++;
         continue;
       }
 
@@ -296,7 +553,10 @@ class SubtitleHelper {
       var format = HlsSubtitleFormat.hlsPlaylist;
 
       if (mergeSegmentsToVttFile) {
-        final subPlaylistContent = await File(localPlaylistPath).readAsString();
+        final subPlaylistContent = utf8.decode(
+          await File(localPlaylistPath).readAsBytes(),
+          allowMalformed: true,
+        );
         final subParsed = _tryParseMediaPlaylist(
           subPlaylistContent,
           Uri.file(localPlaylistPath),
@@ -319,7 +579,9 @@ class SubtitleHelper {
             if (!await segFile.exists()) {
               continue;
             }
-            segmentContents.add(await segFile.readAsString());
+            segmentContents.add(
+              utf8.decode(await segFile.readAsBytes(), allowMalformed: true),
+            );
           }
 
           if (allVttLike && segmentContents.isNotEmpty) {
@@ -337,6 +599,13 @@ class SubtitleHelper {
         }
       }
 
+      final remoteSourceUrl = _matchOriginalSourceUrl(
+        rendition: rendition,
+        ordinal: subOrdinal,
+        originalSubtitleRenditions: originalSubtitleRenditions,
+      );
+      subOrdinal++;
+
       results.add(
         HlsDownloadedSubtitle(
           source: HlsSubtitleSource.internal,
@@ -347,7 +616,7 @@ class SubtitleHelper {
           format: format,
           filePath: sidecarFilePath,
           playlistPath: localPlaylistPath,
-          sourceUrl: rendition.uri.toString(),
+          sourceUrl: remoteSourceUrl ?? rendition.uri.toString(),
           isDefault: rendition.isDefault,
           autoSelect: rendition.autoSelect,
           isForced: rendition.isForced,
@@ -357,6 +626,30 @@ class SubtitleHelper {
     }
 
     return results;
+  }
+
+  static String? _matchOriginalSourceUrl({
+    required HlsMediaRendition rendition,
+    required int ordinal,
+    required List<HlsMediaRendition> originalSubtitleRenditions,
+  }) {
+    if (originalSubtitleRenditions.isEmpty) {
+      return null;
+    }
+    for (final candidate in originalSubtitleRenditions) {
+      if (candidate.uri == null) {
+        continue;
+      }
+      if (candidate.name == rendition.name &&
+          normalizeLanguage(candidate.language) ==
+              normalizeLanguage(rendition.language)) {
+        return candidate.uri.toString();
+      }
+    }
+    if (ordinal < originalSubtitleRenditions.length) {
+      return originalSubtitleRenditions[ordinal].uri?.toString();
+    }
+    return null;
   }
 
   /// Attaches external HLS-compatible subtitle playlists (`.m3u8`) as
@@ -411,16 +704,21 @@ class SubtitleHelper {
 
     const groupId = 'subs';
     final usedNames = <String>{};
+    var hasDefault = false;
     final subtitleRenditions = <(HlsMediaRendition, String)>[];
     for (final entry in externalEntries) {
       final uniqueName = _dedupeName(entry.subtitle.name, usedNames);
+      final isDefault = entry.subtitle.isDefault && !hasDefault;
+      if (isDefault) {
+        hasDefault = true;
+      }
       subtitleRenditions.add((
         HlsMediaRendition(
           type: 'SUBTITLES',
           groupId: groupId,
           name: uniqueName,
           language: entry.subtitle.language,
-          isDefault: entry.subtitle.isDefault,
+          isDefault: isDefault,
           autoSelect: entry.subtitle.autoSelect,
           isForced: entry.subtitle.isForced,
         ),
@@ -463,18 +761,29 @@ class SubtitleHelper {
       for (final r in parsedMaster.mediaRenditions)
         if (r.type.toUpperCase() == 'SUBTITLES' && r.groupId == groupId) r.name,
     };
+    // RFC 8216 §4.3.4.1 forbids more than one DEFAULT=YES per GROUP-ID.
+    var hasDefault = parsedMaster.mediaRenditions.any(
+      (r) =>
+          r.type.toUpperCase() == 'SUBTITLES' &&
+          r.groupId == groupId &&
+          r.isDefault,
+    );
 
     final mediaLines = <String>[];
     for (final entry in externalEntries) {
       final sub = entry.subtitle;
       final uniqueName = _dedupeName(sub.name, usedNames);
+      final isDefault = sub.isDefault && !hasDefault;
+      if (isDefault) {
+        hasDefault = true;
+      }
       final attrs = <String>[
         'TYPE=SUBTITLES',
         'GROUP-ID=${_quoteAttr(groupId)}',
         'NAME=${_quoteAttr(uniqueName)}',
         if (sub.language.trim().isNotEmpty)
           'LANGUAGE=${_quoteAttr(sub.language.trim())}',
-        'DEFAULT=${sub.isDefault ? 'YES' : 'NO'}',
+        'DEFAULT=${isDefault ? 'YES' : 'NO'}',
         'AUTOSELECT=${sub.autoSelect ? 'YES' : 'NO'}',
         if (sub.isForced) 'FORCED=YES',
         'URI=${_quoteAttr(entry.relativePlaylistUri)}',

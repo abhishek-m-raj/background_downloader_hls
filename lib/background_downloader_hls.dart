@@ -8,11 +8,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'helper.dart';
+import 'progress_estimator.dart';
 import 'subtitle_helper.dart';
 import 'types.dart';
 
 export 'package:background_downloader/background_downloader.dart';
 export 'package:background_downloader/hls.dart';
+export 'progress_estimator.dart';
 export 'subtitle_helper.dart';
 export 'types.dart';
 
@@ -412,17 +414,37 @@ class HlsDownloader {
       }
 
       final appDocDir = await getApplicationDocumentsDirectory();
-      final outputRootPath =
+      final baseOutputRootPath =
           options.outputDirectoryPath?.trim().isNotEmpty == true
           ? options.outputDirectoryPath!.trim()
           : appDocDir.path;
-      await Directory(outputRootPath).create(recursive: true);
 
-      final requestedOutputMode = options.effectiveOutputMode;
       final sanitizedBaseName = _helper.sanitizeFileName(fileName);
       final baseStem = p.extension(sanitizedBaseName).isEmpty
           ? sanitizedBaseName
           : p.basenameWithoutExtension(sanitizedBaseName);
+
+      var requestedOutputMode = options.effectiveOutputMode;
+      final autoFallbackToLocalPlaylist =
+          requestedOutputMode == HlsOutputMode.stitchSegments &&
+          manifest.hasSeparateAudio &&
+          options.subtitleMuxer == null &&
+          options.fallbackToLocalPlaylist;
+      if (autoFallbackToLocalPlaylist) {
+        requestedOutputMode = HlsOutputMode.localPlaylist;
+        _log(
+          options: options,
+          level: HlsLogLevel.info,
+          message:
+              'HLS stream has separate demuxed audio renditions; falling back '
+              'to HlsOutputMode.localPlaylist',
+        );
+      }
+
+      final outputRootPath = autoFallbackToLocalPlaylist
+          ? p.join(baseOutputRootPath, baseStem)
+          : baseOutputRootPath;
+      await Directory(outputRootPath).create(recursive: true);
 
       // Isolated directory for HlsDownloadTask artifacts (segments, child
       // playlists, encryption keys, init maps).
@@ -505,6 +527,39 @@ class HlsDownloader {
         }),
       );
 
+      final progressEstimator = HlsProgressEstimator(
+        totalSegments: manifest.segments.length,
+        totalDurationSeconds: manifest.totalDurationSeconds,
+        // Use AVERAGE-BANDWIDTH only; peak BANDWIDTH on HLS CDNs is often
+        // 2x-10x higher than actual stream size and causes huge initial
+        // total MB/GB overestimates.
+        estimatedBitrateBps: manifest.selectedVariant?.averageBandwidth,
+        assetProgressStart: manifest.isMasterPlaylist ? 0.06 : 0.03,
+        assetProgressSpan: 0.90,
+      );
+
+      String? logicalWorkDirPath;
+      try {
+        final appSupportPath = await Task.baseDirectoryPath(
+          BaseDirectory.applicationSupport,
+        );
+        logicalWorkDirPath = HlsProgressEstimator.logicalTaskWorkDirectoryPath(
+          appSupportPath: appSupportPath,
+          taskId: nativeTaskId,
+        );
+      } catch (_) {
+        try {
+          final appSupportDir = await getApplicationSupportDirectory();
+          logicalWorkDirPath =
+              HlsProgressEstimator.logicalTaskWorkDirectoryPath(
+                appSupportPath: appSupportDir.path,
+                taskId: nativeTaskId,
+              );
+        } catch (_) {
+          // Optional telemetry enhancement; falls back cleanly to bitrate estimate.
+        }
+      }
+
       session.phase = HlsDownloadPhase.downloading;
       _emitOverallUpdate(
         HlsOverallTaskUpdate(
@@ -514,6 +569,8 @@ class HlsDownloader {
           completedSegments: 0,
           failedSegments: 0,
           progress: 0.0,
+          totalExpectedFileSize: progressEstimator.totalExpectedFileSize,
+          downloadedBytes: 0,
           message: 'Downloading HLS stream',
         ),
       );
@@ -526,6 +583,8 @@ class HlsDownloader {
         session: session,
         transfer: transfer,
         totalSegments: manifest.segments.length,
+        progressEstimator: progressEstimator,
+        logicalWorkDirPath: logicalWorkDirPath,
         options: options,
       );
 
@@ -533,6 +592,7 @@ class HlsDownloader {
 
       if (finalStatusUpdate.status == TaskStatus.paused) {
         session.phase = HlsDownloadPhase.paused;
+        final telemetry = progressEstimator.current;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
             downloadId: downloadId,
@@ -542,6 +602,8 @@ class HlsDownloader {
                 ((transfer.progress ?? 0.0) * manifest.segments.length).floor(),
             failedSegments: 0,
             progress: (transfer.progress ?? 0.0).clamp(0.0, 1.0),
+            totalExpectedFileSize: telemetry.totalExpectedFileSize,
+            downloadedBytes: telemetry.downloadedBytes,
             message: 'Paused',
             latestTaskUpdate: finalStatusUpdate,
           ),
@@ -581,6 +643,7 @@ class HlsDownloader {
         final internalSubs = await SubtitleHelper.extractInternalSubtitles(
           masterPlaylistPath: localPlaylistPath,
           mergeSegmentsToVttFile: true,
+          originalSubtitleRenditions: manifest.subtitleRenditions,
         );
         downloadedSubtitles.addAll(internalSubs);
       }
@@ -603,6 +666,7 @@ class HlsDownloader {
           : outputRootPath;
 
       if (externalToDownload.isNotEmpty) {
+        final telemetry = progressEstimator.current;
         session.phase = HlsDownloadPhase.downloadingSubtitles;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
@@ -612,6 +676,9 @@ class HlsDownloader {
             completedSegments: manifest.segments.length,
             failedSegments: 0,
             progress: 0.92,
+            totalExpectedFileSize: telemetry.totalExpectedFileSize,
+            downloadedBytes:
+                telemetry.downloadedBytes ?? telemetry.totalExpectedFileSize,
             totalSubtitles: externalToDownload.length,
             completedSubtitles: 0,
             message: 'Downloading external subtitles',
@@ -623,6 +690,11 @@ class HlsDownloader {
           session: session,
           baseStem: baseStem,
           targetDirPath: externalTargetDir,
+          fallbackWorkDirPath: hlsWorkDirectoryPath,
+          totalSegments: manifest.segments.length,
+          totalExpectedFileSize: telemetry.totalExpectedFileSize,
+          downloadedBytes:
+              telemetry.downloadedBytes ?? telemetry.totalExpectedFileSize,
           externalSubtitles: externalToDownload,
           videoDurationSeconds: manifest.totalDurationSeconds,
           options: options,
@@ -643,6 +715,7 @@ class HlsDownloader {
           localPlaylistPath != null &&
           options.attachSubtitlesToPlaylist &&
           externalPlaylistAttachments.isNotEmpty) {
+        final telemetry = progressEstimator.current;
         session.phase = HlsDownloadPhase.attachingSubtitles;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
@@ -652,6 +725,9 @@ class HlsDownloader {
             completedSegments: manifest.segments.length,
             failedSegments: 0,
             progress: 0.96,
+            totalExpectedFileSize: telemetry.totalExpectedFileSize,
+            downloadedBytes:
+                telemetry.downloadedBytes ?? telemetry.totalExpectedFileSize,
             totalSubtitles: downloadedSubtitles.length,
             completedSubtitles: downloadedSubtitles.length,
             message: 'Attaching subtitles to playlist',
@@ -677,6 +753,7 @@ class HlsDownloader {
           }
           primaryOutputPath = destinationVideoPath;
         } else if (!manifest.hasSeparateAudio) {
+          final telemetry = progressEstimator.current;
           session.phase = HlsDownloadPhase.combining;
           _emitOverallUpdate(
             HlsOverallTaskUpdate(
@@ -686,6 +763,9 @@ class HlsDownloader {
               completedSegments: manifest.segments.length,
               failedSegments: 0,
               progress: 0.95,
+              totalExpectedFileSize: telemetry.totalExpectedFileSize,
+              downloadedBytes:
+                  telemetry.downloadedBytes ?? telemetry.totalExpectedFileSize,
               totalSubtitles: downloadedSubtitles.length,
               completedSubtitles: downloadedSubtitles.length,
               message: manifest.isEncrypted
@@ -781,6 +861,8 @@ class HlsDownloader {
           }
           localPlaylistPath = movedPlaylistPath;
           primaryOutputPath = movedPlaylistPath;
+          session.segmentDirectoryPath = normalizedTarget;
+          await _safeDeleteDirectory(normalizedCurrent);
         }
       }
 
@@ -789,6 +871,7 @@ class HlsDownloader {
       var attachedToContainer = false;
       final muxer = options.subtitleMuxer;
       if (muxer != null) {
+        final telemetry = progressEstimator.current;
         session.phase = HlsDownloadPhase.attachingSubtitles;
         _emitOverallUpdate(
           HlsOverallTaskUpdate(
@@ -798,6 +881,9 @@ class HlsDownloader {
             completedSegments: manifest.segments.length,
             failedSegments: 0,
             progress: 0.98,
+            totalExpectedFileSize: telemetry.totalExpectedFileSize,
+            downloadedBytes:
+                telemetry.downloadedBytes ?? telemetry.totalExpectedFileSize,
             totalSubtitles: downloadedSubtitles.length,
             completedSubtitles: downloadedSubtitles.length,
             message: 'Embedding subtitles into video container',
@@ -859,7 +945,8 @@ class HlsDownloader {
         downloadId: downloadId,
         filePath: primaryOutputPath,
         playlistFilePath: localPlaylistPath,
-        segmentDirectoryPath: hlsWorkDirectoryPath,
+        segmentDirectoryPath:
+            session.segmentDirectoryPath ?? hlsWorkDirectoryPath,
         manifestUrl: manifestUrl,
         resolvedPlaylistUrl: manifest.mediaPlaylistUri.toString(),
         displayName: fileName,
@@ -871,9 +958,15 @@ class HlsDownloader {
 
       int? outputFileSize;
       try {
-        final outputFile = File(primaryOutputPath);
-        if (await outputFile.exists()) {
-          outputFileSize = await outputFile.length();
+        if (requestedOutputMode == HlsOutputMode.localPlaylist) {
+          outputFileSize = await HlsProgressEstimator.measureDirectoryBytes(
+            p.dirname(primaryOutputPath),
+          );
+        } else {
+          final outputFile = File(primaryOutputPath);
+          if (await outputFile.exists()) {
+            outputFileSize = await outputFile.length();
+          }
         }
       } catch (_) {
         // Intentionally ignored.
@@ -941,6 +1034,8 @@ class HlsDownloader {
             completedSegments: lastKnown?.completedSegments ?? 0,
             failedSegments: lastKnown?.failedSegments ?? 0,
             progress: lastKnown?.progress ?? 0.0,
+            totalExpectedFileSize: lastKnown?.totalExpectedFileSize,
+            downloadedBytes: lastKnown?.downloadedBytes,
             message: error.message,
             latestTaskUpdate: lastKnown?.latestTaskUpdate,
           ),
@@ -997,46 +1092,140 @@ class HlsDownloader {
     required _HlsDownloadSession session,
     required Transfer transfer,
     required int totalSegments,
+    required HlsProgressEstimator progressEstimator,
+    required String? logicalWorkDirPath,
     required HlsDownloadOptions options,
   }) async {
     StreamSubscription<TaskUpdate>? sub;
+    Timer? pollTimer;
+    var lastDiskScan = DateTime.fromMillisecondsSinceEpoch(0);
+    int? lastDiskBytes;
+    var isScanningDisk = false;
+    var isFinished = false;
+
+    Future<void> emitSnapshot({TaskUpdate? update}) async {
+      if (isFinished) {
+        return;
+      }
+
+      final now = DateTime.now();
+      if (logicalWorkDirPath != null &&
+          !isScanningDisk &&
+          now.difference(lastDiskScan).inMilliseconds >= 400) {
+        isScanningDisk = true;
+        lastDiskScan = now;
+        try {
+          final measured = await HlsProgressEstimator.measureDirectoryBytes(
+            logicalWorkDirPath,
+          );
+          if (measured != null && measured > 0) {
+            lastDiskBytes = measured;
+          }
+        } finally {
+          isScanningDisk = false;
+        }
+      }
+
+      if (isFinished) {
+        return;
+      }
+
+      final progress = (transfer.progress ?? 0.0).clamp(0.0, 1.0);
+      final approxCompleted = (progress * totalSegments).floor().clamp(
+        0,
+        totalSegments,
+      );
+
+      final progressUpdate = update is TaskProgressUpdate ? update : null;
+      final telemetry = progressEstimator.sample(
+        progress: progress,
+        diskBytes: lastDiskBytes,
+        updateExpectedFileSize:
+            progressUpdate != null && progressUpdate.hasExpectedFileSize
+            ? progressUpdate.expectedFileSize
+            : null,
+        updateNetworkSpeed:
+            progressUpdate != null && progressUpdate.hasNetworkSpeed
+            ? progressUpdate.networkSpeed
+            : null,
+        updateTimeRemaining:
+            progressUpdate != null && progressUpdate.hasTimeRemaining
+            ? progressUpdate.timeRemaining
+            : null,
+      );
+
+      if (progressUpdate != null) {
+        options.batchProgressCallback?.call(approxCompleted, 0);
+      }
+
+      _emitOverallUpdate(
+        HlsOverallTaskUpdate(
+          downloadId: downloadId,
+          phase: session.control == _SessionControl.pause
+              ? HlsDownloadPhase.paused
+              : HlsDownloadPhase.downloading,
+          totalSegments: totalSegments,
+          completedSegments: approxCompleted,
+          failedSegments: 0,
+          progress: progress,
+          totalExpectedFileSize: telemetry.totalExpectedFileSize,
+          downloadedBytes: telemetry.downloadedBytes,
+          networkSpeed: telemetry.networkSpeed,
+          timeRemaining: telemetry.timeRemaining,
+          holdReason: transfer.holdReason == TransferHoldReason.none
+              ? null
+              : transfer.holdReason,
+          message: _statusMessageForTransfer(transfer),
+          latestTaskUpdate: update,
+        ),
+      );
+    }
+
+    final completer = Completer<TaskStatusUpdate>();
     try {
       sub = transfer.updates.listen((update) {
-        final progress = (transfer.progress ?? 0.0).clamp(0.0, 1.0);
-        final approxCompleted = (progress * totalSegments).floor().clamp(
-          0,
-          totalSegments,
-        );
-        if (update is TaskProgressUpdate) {
-          options.batchProgressCallback?.call(approxCompleted, 0);
+        // TaskStatus.paused is not a final state in background_downloader, so
+        // transfer.result never completes on pause. Complete explicitly so
+        // pauseDownload unblocks callers and frees concurrency slots.
+        if (update is TaskStatusUpdate &&
+            (update.status == TaskStatus.paused ||
+                update.status.isFinalState)) {
+          if (!completer.isCompleted) {
+            completer.complete(update);
+          }
+          return;
         }
-        _emitOverallUpdate(
-          HlsOverallTaskUpdate(
-            downloadId: downloadId,
-            phase: session.control == _SessionControl.pause
-                ? HlsDownloadPhase.paused
-                : HlsDownloadPhase.downloading,
-            totalSegments: totalSegments,
-            completedSegments: approxCompleted,
-            failedSegments: 0,
-            progress: progress,
-            networkSpeed: update is TaskProgressUpdate && update.hasNetworkSpeed
-                ? update.networkSpeed
-                : null,
-            timeRemaining:
-                update is TaskProgressUpdate && update.hasTimeRemaining
-                ? update.timeRemaining
-                : null,
-            holdReason: transfer.holdReason == TransferHoldReason.none
-                ? null
-                : transfer.holdReason,
-            message: _statusMessageForTransfer(transfer),
-            latestTaskUpdate: update,
-          ),
-        );
+        unawaited(emitSnapshot(update: update));
       });
-      return await transfer.result;
+      unawaited(
+        transfer.result.then(
+          (statusUpdate) {
+            if (!completer.isCompleted) {
+              completer.complete(statusUpdate);
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          },
+        ),
+      );
+      if (transfer.status == TaskStatus.paused && !completer.isCompleted) {
+        completer.complete(TaskStatusUpdate(transfer.task, TaskStatus.paused));
+      }
+      // Periodically refresh disk-backed telemetry so speed, size, and ETA keep
+      // updating even when the platform throttles TaskProgressUpdate events.
+      pollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (session.control == _SessionControl.none &&
+            transfer.status == TaskStatus.running) {
+          unawaited(emitSnapshot());
+        }
+      });
+      return await completer.future;
     } finally {
+      isFinished = true;
+      pollTimer?.cancel();
       await sub?.cancel();
     }
   }
@@ -1061,6 +1250,10 @@ class HlsDownloader {
     required _HlsDownloadSession session,
     required String baseStem,
     required String targetDirPath,
+    required String fallbackWorkDirPath,
+    required int totalSegments,
+    required int? totalExpectedFileSize,
+    required int? downloadedBytes,
     required List<HlsExternalSubtitle> externalSubtitles,
     required double videoDurationSeconds,
     required HlsDownloadOptions options,
@@ -1100,6 +1293,7 @@ class HlsDownloader {
             displayName: displayName,
             extSub: extSub,
             targetDirPath: targetDirPath,
+            fallbackWorkDirPath: fallbackWorkDirPath,
             headers: mergedHeaders,
             options: options,
           );
@@ -1113,6 +1307,21 @@ class HlsDownloader {
               ),
             ));
           }
+          _emitOverallUpdate(
+            HlsOverallTaskUpdate(
+              downloadId: downloadId,
+              phase: HlsDownloadPhase.downloadingSubtitles,
+              totalSegments: totalSegments,
+              completedSegments: totalSegments,
+              failedSegments: 0,
+              progress: 0.92 + (0.04 * (i + 1) / externalSubtitles.length),
+              totalExpectedFileSize: totalExpectedFileSize,
+              downloadedBytes: downloadedBytes,
+              totalSubtitles: externalSubtitles.length,
+              completedSubtitles: i + 1,
+              message: 'Downloaded subtitle ${i + 1}/${externalSubtitles.length}',
+            ),
+          );
           continue;
         }
 
@@ -1128,6 +1337,17 @@ class HlsDownloader {
             extSub.format ??
             SubtitleHelper.detectFormat(extSub.url, content: rawBody);
 
+        final validationError = SubtitleHelper.validateSubtitleContent(
+          rawBody,
+          effectiveFormat,
+        );
+        if (validationError != null) {
+          throw HlsDownloadException(
+            code: HlsErrorCode.subtitleDownloadFailed,
+            message: '$validationError (${extSub.url})',
+          );
+        }
+
         if (effectiveFormat == HlsSubtitleFormat.hlsPlaylist) {
           final downloadedPlaylistSub = await _downloadExternalSubtitlePlaylist(
             downloadId: downloadId,
@@ -1138,6 +1358,7 @@ class HlsDownloader {
             displayName: displayName,
             extSub: extSub,
             targetDirPath: targetDirPath,
+            fallbackWorkDirPath: fallbackWorkDirPath,
             headers: mergedHeaders,
             options: options,
             preloadedManifestContent: rawBody,
@@ -1152,6 +1373,21 @@ class HlsDownloader {
               ),
             ));
           }
+          _emitOverallUpdate(
+            HlsOverallTaskUpdate(
+              downloadId: downloadId,
+              phase: HlsDownloadPhase.downloadingSubtitles,
+              totalSegments: totalSegments,
+              completedSegments: totalSegments,
+              failedSegments: 0,
+              progress: 0.92 + (0.04 * (i + 1) / externalSubtitles.length),
+              totalExpectedFileSize: totalExpectedFileSize,
+              downloadedBytes: downloadedBytes,
+              totalSubtitles: externalSubtitles.length,
+              completedSubtitles: i + 1,
+              message: 'Downloaded subtitle ${i + 1}/${externalSubtitles.length}',
+            ),
+          );
           continue;
         }
 
@@ -1213,10 +1449,12 @@ class HlsDownloader {
           HlsOverallTaskUpdate(
             downloadId: downloadId,
             phase: HlsDownloadPhase.downloadingSubtitles,
-            totalSegments: 0,
-            completedSegments: 0,
+            totalSegments: totalSegments,
+            completedSegments: totalSegments,
             failedSegments: 0,
             progress: 0.92 + (0.04 * (i + 1) / externalSubtitles.length),
+            totalExpectedFileSize: totalExpectedFileSize,
+            downloadedBytes: downloadedBytes,
             totalSubtitles: externalSubtitles.length,
             completedSubtitles: i + 1,
             message: 'Downloaded subtitle ${i + 1}/${externalSubtitles.length}',
@@ -1273,6 +1511,7 @@ class HlsDownloader {
     required String displayName,
     required HlsExternalSubtitle extSub,
     required String targetDirPath,
+    required String fallbackWorkDirPath,
     required Map<String, String> headers,
     required HlsDownloadOptions options,
     String? preloadedManifestContent,
@@ -1299,11 +1538,22 @@ class HlsDownloader {
       );
     }
 
+    var downloadDirPath = targetDirPath;
+    (BaseDirectory, String, String) splitTarget;
+    try {
+      splitTarget = await Task.split(
+        filePath: p.join(targetDirPath, 'placeholder.vtt'),
+      );
+    } catch (_) {
+      downloadDirPath = p.join(fallbackWorkDirPath, 'ext_sub_$index');
+      await Directory(downloadDirPath).create(recursive: true);
+      splitTarget = await Task.split(
+        filePath: p.join(downloadDirPath, 'placeholder.vtt'),
+      );
+    }
+
     final segmentContents = <String>[];
     final localSegNames = <String>[];
-    final splitTarget = await Task.split(
-      filePath: p.join(targetDirPath, 'placeholder.vtt'),
-    );
     final segTasks = <DownloadTask>[];
 
     for (var s = 0; s < parsed.segments.length; s++) {
@@ -1335,6 +1585,8 @@ class HlsDownloader {
     session.subtitleTransfers = [...session.subtitleTransfers, ...transfers];
     final results = await Future.wait(transfers.map((t) => t.result));
 
+    final movedFromFallback =
+        p.normalize(downloadDirPath) != p.normalize(targetDirPath);
     for (var s = 0; s < results.length; s++) {
       if (results[s].status != TaskStatus.complete) {
         throw HlsDownloadException(
@@ -1343,8 +1595,27 @@ class HlsDownloader {
               'Failed to download subtitle segment ${s + 1}/${results.length}',
         );
       }
-      final segFile = File(p.join(targetDirPath, localSegNames[s]));
-      segmentContents.add(await segFile.readAsString());
+      final segFile = File(p.join(downloadDirPath, localSegNames[s]));
+      final segContent = utf8.decode(
+        await segFile.readAsBytes(),
+        allowMalformed: true,
+      );
+      segmentContents.add(segContent);
+      if (movedFromFallback) {
+        await _moveFile(segFile.path, p.join(targetDirPath, localSegNames[s]));
+      }
+    }
+
+    final mergedVtt = SubtitleHelper.mergeVttSegments(segmentContents);
+    final mergedValidationError = SubtitleHelper.validateSubtitleContent(
+      mergedVtt,
+      HlsSubtitleFormat.vtt,
+    );
+    if (mergedValidationError != null) {
+      throw HlsDownloadException(
+        code: HlsErrorCode.subtitleDownloadFailed,
+        message: '$mergedValidationError (${extSub.url})',
+      );
     }
 
     final localPlaylistName = '${baseStem}_ext_sub_${index}_$langTag.m3u8';
@@ -1358,7 +1629,6 @@ class HlsDownloader {
 
     final mergedVttName = '${baseStem}_ext_sub_${index}_$langTag.vtt';
     final mergedVttPath = p.join(targetDirPath, mergedVttName);
-    final mergedVtt = SubtitleHelper.mergeVttSegments(segmentContents);
     await _writeAtomicString(File(mergedVttPath), mergedVtt);
 
     return HlsDownloadedSubtitle(
